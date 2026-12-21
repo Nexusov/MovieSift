@@ -23,6 +23,7 @@ public sealed partial class MainViewModel : ObservableObject
     private TaskCompletionSource? languageWritesIdle;
     private bool hadPendingMediaDecision;
     private bool initializationCompleted;
+    private bool shuttingDown;
 
     [ObservableProperty]
     private bool isAppearanceOpen;
@@ -50,7 +51,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         this.services = services;
         persistenceFailed = !services.DataWritable;
-        ChangeLanguageCommand = new AsyncRelayCommand<string>(ChangeLanguageAsync, _ => Updates?.IsInstalling != true);
+        ChangeLanguageCommand = new AsyncRelayCommand<string>(ChangeLanguageAsync, _ => CanEditPreferences);
         ToggleAppearanceCommand = new RelayCommand(() => IsAppearanceOpen = !IsAppearanceOpen);
         ToggleUpdatesCommand = new RelayCommand(() => IsUpdatesOpen = !IsUpdatesOpen, () => HasUpdates);
         ToggleLanguageCommand = new RelayCommand(() => IsLanguageOpen = !IsLanguageOpen);
@@ -86,7 +87,9 @@ public sealed partial class MainViewModel : ObservableObject
     public string UpdateSummaryText => HasUpdateFailureNotice ? Localization["UpdatesFailureBadge"] : Updates?.AvailableVersionText ?? string.Empty;
     public bool ShowUpdateSummary => HasAvailableUpdate || HasUpdateFailureNotice;
     public IRelayCommand UpdateActionCommand => ToggleUpdatesCommand;
-    public bool CanEditPreferences => Updates?.IsInstalling != true;
+    private bool ShellLocksWorkspace => shuttingDown || Updates?.IsInstalling == true || IsBusy || HasShellCleanupIssue;
+    public bool CanEditPreferences => !shuttingDown && Updates?.IsInstalling != true;
+    public bool IsShuttingDown => shuttingDown;
     public IRelayCommand ToggleAppearanceCommand { get; }
     public IRelayCommand ToggleLanguageCommand { get; }
     public IRelayCommand ToggleUpdatesCommand { get; }
@@ -94,8 +97,9 @@ public sealed partial class MainViewModel : ObservableObject
     public IRelayCommand RemainInWarningReviewCommand { get; }
     public IAsyncRelayCommand CleanInterruptedCommand { get; }
     public bool HasOwnedOperation => IsBusy || Batch.IsBusy || Batch.Presets.IsBusy || Batch.Recovery.HasPendingWork;
-    public bool HasActiveOperation => HasOwnedOperation || Languages.IsBusy || pendingLanguageSaves != 0 || Appearance?.HasPendingSave == true || Updates?.HasPendingWork == true;
-    public bool HasBlockingOperation => IsBusy || Batch.HasBlockingOperation || HasShellCleanupIssue || Updates?.IsInstalling == true;
+    public bool HasActiveOperation => HasOwnedOperation || Batch.OutputPreferences.IsSaving || Languages.IsBusy ||
+        pendingLanguageSaves != 0 || Appearance?.HasPendingSave == true || Updates?.HasPendingWork == true;
+    public bool HasBlockingOperation => ShellLocksWorkspace || Batch.HasBlockingOperation;
     public bool CanEdit => !HasBlockingOperation;
     public bool RequiresCloseDecision => Batch.HasSafetyBlock || HasShellCleanupIssue;
     public bool HasPendingMediaDecision => HasWarningCandidate || RequiresCloseDecision;
@@ -106,7 +110,7 @@ public sealed partial class MainViewModel : ObservableObject
     public bool HasWarningCandidate => Batch.HasWarningCandidate;
     public string WarningCloseSource => Batch.CurrentItemText;
     public bool HasWarningCloseDecision => Batch.HasWarningCloseDecision;
-    public bool CanRespondToWarningClose => HasWarningCloseDecision && !HasOwnedOperation;
+    public bool CanRespondToWarningClose => HasWarningCloseDecision && !HasOwnedOperation && !shuttingDown;
     public bool HasInterrupted => !interrupted.IsDefaultOrEmpty;
     public bool HasCleanableInterrupted => interrupted.Any(entry => entry.CanClean && entry.Output is not null);
     public string InterruptedDetails => DescribeInterrupted();
@@ -116,7 +120,7 @@ public sealed partial class MainViewModel : ObservableObject
     public string Diagnostics => string.Join(Environment.NewLine, new[] { cleanupFailure?.Detail, CleanupDetails }
         .Where(detail => !string.IsNullOrWhiteSpace(detail)));
     public bool HasDiagnostics => !string.IsNullOrWhiteSpace(Diagnostics);
-    public bool CanInstallUpdate => initializationCompleted && !Languages.IsBusy && !HasOwnedOperation && !Batch.HasBlockingOperation && pendingLanguageSaves == 0 &&
+    public bool CanInstallUpdate => initializationCompleted && !shuttingDown && !Languages.IsBusy && !HasOwnedOperation && !Batch.HasBlockingOperation && pendingLanguageSaves == 0 &&
         !HasPendingMediaDecision && !HasInterrupted && !HasCleanupIssue && !PersistenceFailed;
     private bool HasShellCleanupIssue => cleanupFailure is not null || !string.IsNullOrWhiteSpace(CleanupDetails);
 
@@ -176,8 +180,35 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    /// <summary>Awaits the single media owner and any explicit interrupted-storage cleanup.</summary>
-    public async Task ShutdownAsync()
+    /// <summary>Freeze new work until the window closes or a mandatory ownership decision interrupts close.</summary>
+    public Task ShutdownAsync() => WaitForCloseAsync();
+
+    /// <summary>Starts the explicit discard before locking the workspace and never cancels its cleanup.</summary>
+    public Task<bool> DiscardWarningsForCloseAsync() => WaitForCloseAsync(Batch.DiscardWarningsForCloseAsync());
+
+    private async Task<bool> WaitForCloseAsync(Task<bool>? discard = null)
+    {
+        shuttingDown = true;
+        NotifyPresentation();
+
+        try
+        {
+            if (discard is not null && !await discard)
+            {
+                return false;
+            }
+
+            await DrainOperationsAsync();
+            return true;
+        }
+        finally
+        {
+            shuttingDown = false;
+            NotifyPresentation();
+        }
+    }
+
+    private async Task DrainOperationsAsync()
     {
         var batchShutdown = Batch.ShutdownAsync();
         var languageShutdown = Languages.ShutdownAsync();
@@ -209,21 +240,6 @@ public sealed partial class MainViewModel : ObservableObject
 
     /// <summary>Leaves the warning candidate with its existing batch owner until the user decides.</summary>
     public void RequestWarningCloseReview() => Batch.RequestWarningCloseReview();
-
-    /// <summary>Awaits the existing explicit warning-discard lifecycle before allowing close.</summary>
-    public async Task<bool> DiscardWarningsForCloseAsync()
-    {
-        var languageShutdown = Languages.ShutdownAsync();
-        var canClose = await Batch.DiscardWarningsForCloseAsync();
-        await languageShutdown;
-
-        if (canClose && Appearance is not null)
-        {
-            await Appearance.WhenIdleAsync();
-        }
-
-        return canClose;
-    }
 
     /// <summary>Updates availability while shell-owned interrupted-storage cleanup is active.</summary>
     partial void OnIsBusyChanged(bool value) => NotifyPresentation();
@@ -273,7 +289,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Updates translated presentation immediately and persists only the language code.</summary>
     private async Task ChangeLanguageAsync(string? language)
     {
-        if (Updates?.IsInstalling == true)
+        if (!CanEditPreferences)
         {
             return;
         }
@@ -379,7 +395,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Shares only shell availability and persistence status with the sole media workspace.</summary>
     private void NotifyPresentation()
     {
-        Batch.SetWorkspaceAccess(new(IsBusy || HasShellCleanupIssue || Updates?.IsInstalling == true, PersistenceFailed));
+        Batch.SetWorkspaceAccess(new(ShellLocksWorkspace, PersistenceFailed));
 
         var newlyPendingDecision = HasPendingMediaDecision && !hadPendingMediaDecision;
         hadPendingMediaDecision = HasPendingMediaDecision;

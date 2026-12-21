@@ -149,6 +149,64 @@ internal static class MkvMetadataXml
         return expected;
     }
 
+    /// <summary>Accounts for regenerated ordinary chapter identities only if content, order and all tag targets correspond.</summary>
+    internal static bool MatchChapters(XmlComparison request, XDocument expectedTags)
+    {
+        if (Equivalent(request))
+        {
+            return true;
+        }
+
+        var expected = new XDocument(request.Expected);
+
+        foreach (var name in new[] { "EditionUID", "ChapterUID" })
+        {
+            var original = expected.Descendants(name).ToArray();
+            var output = request.Actual.Descendants(name).ToArray();
+
+            if (original.Length != output.Length)
+            {
+                return false;
+            }
+
+            var map = new Dictionary<ulong, ulong>();
+            var used = new HashSet<ulong>();
+
+            for (var index = 0; index < original.Length; index++)
+            {
+                if (!TryUid(original[index], out var before) || !TryUid(output[index], out var after)
+                    || !map.TryAdd(before, after) || !used.Add(after))
+                {
+                    return false;
+                }
+
+                original[index].Value = output[index].Value;
+            }
+
+            foreach (var target in expectedTags.Descendants("Targets").Elements(name))
+            {
+                if (target.Value == "0")
+                {
+                    continue;
+                }
+
+                if (!TryUid(target, out var uid) || !map.TryGetValue(uid, out var translated))
+                {
+                    return false;
+                }
+
+                target.Value = translated.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        return Equivalent(new(expected, request.Actual));
+    }
+
+    private static bool TryUid(XElement element, out ulong value)
+    {
+        return ulong.TryParse(element.Value, NumberStyles.None, CultureInfo.InvariantCulture, out value) && value != 0;
+    }
+
     /// <summary>Compares semantic element content, tolerating only equivalent newly added IETF language fields.</summary>
     internal static bool Equivalent(XmlComparison request)
     {

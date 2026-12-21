@@ -24,13 +24,13 @@ Track IDs belong to a particular file and backend. They are distinct from Matros
 
 A sole queue entry uses the shared file-local track editor directly. Multiple entries use the aggregate editor, even when only one is included; both presentations retain the same item editors and session authority.
 
-The common list is the **union** of included inspections. `TrackGroupingPolicy` groups exact canonical language, title, codec/channels, forced status and semantic roles; unknown/conflicting metadata stays separate. Duplicates and per-file exceptions remain visible. Default/enabled flags are displayed separately.
+The common list is the **union** of included inspections. `TrackGroupingPolicy` groups exact canonical language, title, codec/channels, forced status and semantic roles; unknown/conflicting metadata stays separate. MP4 dub and captions roles participate in grouping and labels. Duplicates and per-file exceptions remain visible. Default/enabled flags are displayed separately.
 
 Remove/Restore buttons are a presentation of the existing Keep choices, not a second selection model. Removed cards remain in their source/group order with semantic muted colors; their restore controls remain readable. Video is locked. Mixed-group removal targets editable members only.
 
-The projection references authoritative session choices. Group, member and remove-all-subtitles edits validate the whole request before applying it atomically. Actual edits invalidate affected plans and Review; no-op edits preserve them. Completed results stay locked.
+The projection references authoritative session choices. Bulk edits index projected members by reference and validate track identities and selections per file. Group, member and remove-all-subtitles edits validate the whole request before applying it atomically. Actual edits invalidate affected plans and Review; no-op edits preserve them. Completed results stay locked.
 
-**Review** creates independent immutable plans and validates every included unfinished item. Unresolved included files block Run. A plan captures source/backend identity, retained tracks, destination, output mode and relevant consent. Source, selection or output changes require another Review; language and appearance changes do not. Review neither runs workers nor creates output directories. Its compact projection lists actual removed identities and retained category counts with expandable details. The separate Run action remains outside the scrolling rows and consumes a current review once. Visible Copy/Replace cards delegate to the existing output-mode edit path, including approval invalidation and replacement confirmation.
+**Review** creates independent immutable plans and validates every included unfinished item. Filesystem validation runs off the UI thread against the frozen snapshot. Completion rechecks its revision. Unresolved included files block Run. A plan captures source/backend identity, retained tracks, destination, output mode and relevant consent. Source, selection or output changes require another Review; language and appearance changes do not. Review neither runs workers nor creates output directories. Its compact projection lists actual removed identities and retained category counts with expandable details. The separate Run action remains outside the scrolling rows and consumes a current review once. Visible Copy/Replace cards delegate to the existing output-mode edit path, including approval invalidation and replacement confirmation.
 
 NoChange still validates the source and selection, but skips remuxing and destination-only checks. It neither creates a copy nor replaces the original. Other jobs must still avoid its source path, just as they must avoid excluded sources.
 
@@ -68,7 +68,7 @@ The catalog validates names, values and JSON depth within 100 presets and 65,536
 
 | Adapter | Processing | Per-job verification |
 | --- | --- | --- |
-| MKVToolNix | `mkvmerge` with explicit retained IDs/order and effective flags | Track mapping/properties, title, semantic chapter/tag XML, attachment metadata and frame timestamps/counts |
+| MKVToolNix | `mkvmerge` with explicit retained IDs/order and effective flags | Track mapping/properties, title, semantic chapter/tag XML, attachment metadata, extracted UTF-8 cues and frame timestamps/counts |
 | FFmpeg/ffprobe | Explicit source-index maps and stream copy for every retained stream | Approved mapping, codec initialization, admitted metadata/dispositions/chapters, streamed packet payload hashes and rational timing |
 
 MKV's bounded Segment/Info reader supplements identification with linkage checks. Chapter/tag XML disables DTDs and external resolution; language comparison uses an explicit alias registry. Retained MKV encoded bytes and attachment payloads are compared in fixtures, not hashed by every job.
@@ -81,7 +81,7 @@ Whole-container byte equality is not expected after remuxing. Timing exceptions,
 
 Executables are absolute, application-relative paths. Commands use `ProcessStartInfo.ArgumentList` and `UseShellExecute=false`; user paths never pass through a shell. Both output streams drain continuously while retained diagnostics and structured records remain bounded. Truncated/malformed machine output fails verification.
 
-Cancellation terminates and awaits the owned worker, including inspection/verification processes. If termination cannot be confirmed, its candidate remains protected from deletion. Probe/startup operations have time bounds; valid large remuxes are not cut off by a small fixed timeout. Closing the UI awaits safe shutdown or exposes the unresolved decision.
+Cancellation terminates and awaits the owned worker, including inspection/verification processes. If termination cannot be confirmed, its candidate remains protected from deletion. Probe/startup operations have time bounds; valid large remuxes are not cut off by a small fixed timeout. Closing the UI blocks new work while draining media operations and pending preference writes. A successful publication remains recorded even if a progress callback or subsequent cleanup fails. Cleanup uncertainty blocks further processing.
 
 On Linux, cancellation captures descendants from the owned worker's procfs task/children records before the existing tree-kill request. PID, parent and birth identities are checked; captured descendants must disappear, change birth identity, or enter a non-writing Z/X state before cleanup. Observation is bounded to 256 descendants, 4,096 tasks, 16 KiB per record and the existing 15-second termination budget. Unreadable or incomplete ownership evidence preserves the candidate instead of treating pipe EOF or parent exit as proof that descendants stopped. This observer sends no additional signals.
 
@@ -179,7 +179,7 @@ The shell waits for saves and refuses installation during media work or unresolv
 
 Migration preserves ordinary Linux permissions on the application root and retained files/directories, requires unchanged UID/GID, and rejects extended access/default ACLs, special bits or uninspectable permissions. It does not change ownership or request elevation.
 
-On Windows, current allow/deny DACL entries become a protected snapshot, including inherited entries converted to explicit rules. Owner/group must match. EFS-encrypted data, noncanonical ACLs and unpreservable rules are rejected. Later parent permission changes no longer propagate automatically; SACL audit metadata is outside this contract.
+On Windows, current allow/deny DACL entries become a protected snapshot, including inherited entries converted to explicit rules. Owner/group must match. Only ordinary explicit allow entries may be reordered during creation, with identical rights, identities, flags and multiplicities. EFS-encrypted data, noncanonical ACLs and unpreservable rules are rejected. Later parent permission changes no longer propagate automatically; SACL audit metadata is outside this contract.
 
 A failed switch rolls back where possible. The restarted desktop acknowledges initialization; an exited, unacknowledged new process permits rollback, while a still-running one is not killed or overwritten. The old tree and recovery report remain in the update session. Two directory moves are not one atomic operation; power loss between them may require manual restoration. Version 1.0.0 predates the updater, and 1.1.0's immutable verifier requires root DLLs. Both need one manual migration to layout 2; new code cannot retroactively add support to those published binaries. The new verifier retains legacy flat-package recognition without creating fake compatibility DLLs or weakening manifest checks.
 

@@ -23,6 +23,8 @@ public sealed class LegacyDtsPassthroughIntegrationTests
     [InlineData("dts-derived-properties.mkv", OutputMode.ReplaceSource)]
     [InlineData("dts-derived-properties-laced.mkv", OutputMode.Copy)]
     [InlineData("dts-derived-properties-laced.mkv", OutputMode.ReplaceSource)]
+    [InlineData("dts-derived-properties-variable.mkv", OutputMode.Copy)]
+    [InlineData("dts-derived-properties-variable.mkv", OutputMode.ReplaceSource)]
     [InlineData("dts-derived-properties-overlap.mkv", OutputMode.Copy)]
     [InlineData("dts-derived-properties-overlap.mkv", OutputMode.ReplaceSource)]
     public async Task LegacyDtsHeadersAndTimestampsArePreservedWithoutChangingRetainedPayloads(string fixtureName, OutputMode outputMode)

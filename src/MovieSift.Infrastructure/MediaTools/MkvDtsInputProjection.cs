@@ -39,6 +39,7 @@ internal sealed class MkvDtsInputProjection(MkvDtsProjectionServices services)
         await ValidateOriginalAsync(expected, request.CancellationToken).ConfigureAwait(false);
         OwnedInputProjectionAccess.Validate(request.InputProjection);
         var edits = new List<(ulong Uid, ulong Duration)>();
+        var profiles = new List<LacedAudioTrack>();
 
         foreach (var track in targets)
         {
@@ -48,18 +49,18 @@ internal sealed class MkvDtsInputProjection(MkvDtsProjectionServices services)
 
             if (!validIdentity || !validNumber || !DtsDefaultDurationPolicy.TryReadHeader(track, out var header))
             {
-                throw Unsupported("A retained DTS track needs a unique track identity and supported core-frame evidence before its missing duration can be prepared.");
+                throw Unsupported($"DTS track {track.Id} needs a unique track identity and supported core-frame evidence before its missing duration can be prepared.");
             }
 
-            var proven = await DtsLacedTimestampEvidence.ValidateProfileAsync(new(expected.FullPath, number, header,
-                request.CancellationToken)).ConfigureAwait(false);
-
-            if (!proven)
-            {
-                throw Unsupported("The retained DTS track's frame durations or lacing cannot be established safely; no media processing was started.");
-            }
-
+            profiles.Add(new(track.Id, number, header));
             edits.Add((track.Uid!.Value, DtsDefaultDurationPolicy.RoundedDuration(header)));
+        }
+
+        var error = await MkvLacedTimestampEvidence.ValidateAsync(expected.FullPath, profiles, request.CancellationToken).ConfigureAwait(false);
+
+        if (error is not null)
+        {
+            throw Unsupported(error);
         }
 
         await ValidateOriginalAsync(expected, request.CancellationToken).ConfigureAwait(false);
@@ -172,7 +173,7 @@ internal sealed class MkvDtsInputProjection(MkvDtsProjectionServices services)
         !track.Properties.ContainsKey(DtsDefaultDurationPolicy.PropertyName);
 
     /// <summary>Reports an explicit unsupported representation instead of guessing a codec clock.</summary>
-    private static OperationFailureException Unsupported(string detail) => new(new(ErrorCode.UnsupportedFeature, detail));
+    private static OperationFailureException Unsupported(string detail) => new(new(ErrorCode.UnsupportedFeature, detail, ErrorReason.DtsTiming));
 }
 
 internal sealed record MkvDtsProjectionServices(ISourceAccess SourceAccess, string MkvPropEditPath,

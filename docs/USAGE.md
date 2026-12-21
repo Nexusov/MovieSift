@@ -6,7 +6,7 @@ See the [README](../README.md) for downloads and startup.
 
 ## Choose what to keep
 
-Add local files or a folder. **Audio** and **Subtitles** show tracks from every included file, including tracks found in only one episode. All tracks initially stay in the result. Use **Remove** (×) for an unwanted track. Its card stays in the same position, becomes muted, and offers **Restore**. Video is always kept and has no exclusion action.
+Add local files or a folder. **Audio** and **Subtitles** show tracks from every included file, including tracks found in only one episode. All tracks initially stay in the result. Use **Remove** (Г—) for an unwanted track. Its card stays in the same position, becomes muted, and offers **Restore**. Video is always kept and has no exclusion action.
 
 With one file, its actual tracks are shown directly. Audio and Subtitles have separate tabs; switching tabs does not change choices or Review. Video stays required and can be inspected separately. **Details** contains file information and destination editing without a second track list. With multiple files, remove a group to change its editable tracks together, or expand it for per-file exceptions. Restore reverses an editable track choice. Completed results are unaffected. Grouping uses metadata, not spoken content. The queue-row cross removes that unfinished file from the list without deleting its media.
 
@@ -36,6 +36,8 @@ Replacement still needs space for a complete temporary result. Read-only files, 
 Select **Review changes** and check each file's destination and removed tracks. Retained video/audio/subtitle counts stay visible; expand retained details for the file-local IDs and metadata. Removing the last audio track requires separate confirmation for that file. Unresolved inspection errors in included files prevent Review.
 
 Review does not process files. Use the separate action to create copies or replace the stated number of originals. Selection, destination or output-mode changes require another Review; language and theme changes do not.
+
+If processing pauses on a failed file, the footer identifies the file and reason. Open its details for diagnostics. A resumed replacement still shows the number of originals at risk.
 
 Question-mark help sits beside its subject and opens on hover or keyboard focus. Escape dismisses the open help without changing choices or plans.
 
@@ -87,13 +89,13 @@ Only **Download and update** downloads and installs, then restarts MovieSift. Do
 
 Installation requires a local writable portable folder and its bundled updater. Unsupported locations or permissions require manual migration. Windows updates preserve current access rules as a fixed snapshot; later parent-folder permission changes do not propagate automatically.
 
-The old application remains in the adjacent `.moviesift-update-…/previous` folder. Remove it after checking the new version. If a switch is interrupted, consult `UPDATE-RESULT.txt` in the same update folder. Never replace files beneath a running application.
+The old application remains in the adjacent `.moviesift-update-вЂ¦/previous` folder. Remove it after checking the new version. If a switch is interrupted, consult `UPDATE-RESULT.txt` in the same update folder. Never replace files beneath a running application.
 
 ### Upgrade manually
 
 The 1.2 portable root has one launcher (`MovieSift.exe` on Windows, `MovieSift` on Linux), `app/`, `data/`, and small license/provenance/checksum records. Internal assemblies, runtime, updater, tools, notices and documentation belong under `app/`. Keep that entire directory alongside the launcher; do not move individual DLLs or start the internal updater yourself. The layout does not depend on Windows Hidden attributes or runtime extraction into temporary directories.
 
-The new updater understands this layout and legacy flat packages, but the immutable 1.1 updater does not understand nested packages. Consequently, 1.0/1.1 → 1.2 requires the manual steps below. The old updater rejects an incompatible archive before switching the current installation; this is not a successful upgrade. Existing release archives are not replaced.
+The new updater understands this layout and legacy flat packages, but the immutable 1.1 updater does not understand nested packages. Consequently, 1.0/1.1 в†’ 1.2 requires the manual steps below. The old updater rejects an incompatible archive before switching the current installation; this is not a successful upgrade. Existing release archives are not replaced.
 
 1. Finish or explicitly discard pending work, then close the old copy.
 2. Extract the new release into a separate writable directory. Keep all bundled files together.

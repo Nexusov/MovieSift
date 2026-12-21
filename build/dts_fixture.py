@@ -178,9 +178,27 @@ def create_fixture(request):
             raise ValueError("Original encoded DTS fixture frame changed")
     raw = destination / "original-derived-properties.dts"
     raw.write_bytes(b"".join(frames) * FRAME_REPETITIONS)
-    outputs = [_mux_fixture((merge, raw, destination, laced)) for laced in (False, True)]
+    outputs = [_mux_fixture((merge, raw, destination, layout)) for layout in ("plain", "laced")]
     _create_overlapping_lace_fixture(outputs[1])
+    variable = destination / "original-variable-frames.dts"
+    variable.write_bytes(_variable_frames(frames * FRAME_REPETITIONS))
+    _mux_fixture((merge, variable, destination, "variable"))
     return outputs[0]
+
+
+def _variable_frames(frames):
+    """Add one trailing stuffing byte to every third test frame and update its 14-bit DTS FSIZE."""
+    payload = bytearray()
+    for index, frame in enumerate(frames):
+        if index % 3 != 2:
+            payload.extend(frame)
+            continue
+        header = int.from_bytes(frame[5:8], "big")
+        if (header >> 4) & 0x3FFF != len(frame) - 1:
+            raise ValueError("Unexpected original DTS core size")
+        resized = (header & ~0x3FFF0) | (len(frame) << 4)
+        payload.extend(frame[:5] + resized.to_bytes(3, "big") + frame[8:] + b"\0")
+    return payload
 
 
 def _create_overlapping_lace_fixture(source):
@@ -224,9 +242,10 @@ def _create_overlapping_lace_fixture(source):
 
 def _mux_fixture(request):
     """Cover explicit frame timestamps and codec-derived timestamps within preserved Matroska laces."""
-    merge, raw, destination, laced = request
-    output = destination / ("dts-derived-properties-laced.mkv" if laced else "dts-derived-properties.mkv")
-    lacing_arguments = [] if laced else ["--disable-lacing"]
+    merge, raw, destination, layout = request
+    suffix = "" if layout == "plain" else "-" + layout
+    output = destination / f"dts-derived-properties{suffix}.mkv"
+    lacing_arguments = {"plain": ["--disable-lacing"], "laced": [], "variable": ["--engage", "lacing_ebml"]}[layout]
     command = [str(merge), "--deterministic", "MovieSift-derived-DTS-v1", "--disable-track-statistics-tags", *lacing_arguments,
                "--timestamp-scale", str(SOURCE_TIMESTAMP_SCALE_NANOSECONDS),
                "--track-order", "0:0,2:0,1:0", "-o", str(output), str(destination / "red.ivf"),
@@ -241,19 +260,22 @@ def _mux_fixture(request):
                   "rawDtsBytes": raw.stat().st_size, "rawDtsSha256": hashlib.sha256(raw.read_bytes()).hexdigest(),
                   "trackOrder": "VP8, PCM, DTS; the portable workflow removes the first audio and must retain legacy DTS",
                   "sourceTimestampScaleNanoseconds": SOURCE_TIMESTAMP_SCALE_NANOSECONDS,
-                  "frameTimestamps": "Preserved Matroska laces; codec-derived duration defines intra-lace frame timestamps" if laced else
+                  "frameTimestamps": "Preserved Matroska laces; codec-derived duration defines intra-lace frame timestamps" if layout != "plain" else
                       "Lacing disabled so every original DTS frame has its own explicit timestamp after duration omission",
                   "omittedOptionalElements": removed,
-                  "sourceDtsFramePresentationMilliseconds": _original_frame_timestamps(output.read_bytes()),
+                  "sourceDtsFramePresentationMilliseconds": _original_frame_timestamps(output.read_bytes(), layout == "variable"),
                   "headerTransformation": "Equal-length EBML Void substitution; affected CRCs removed; payload and offsets unchanged",
                   "fixtureSha256": hashlib.sha256(output.read_bytes()).hexdigest(), "fixtureBytes": output.stat().st_size}
+    if layout == "variable":
+        provenance["frameTransformation"] = "One trailing zero byte and adjusted FSIZE on every third original DTS frame, using EBML lacing"
     output.with_suffix(".provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
     return output
 
 
-def _original_frame_timestamps(payload):
+def _original_frame_timestamps(payload, require_ebml=False):
     """Record an independent clock guide from original block anchors and the original encoder's 512 samples at 48 kHz."""
     timestamps = []
+    found_ebml = False
     duration_milliseconds = Decimal(512) * Decimal(1000) / Decimal(48000)
     for identifier, _, content, end in _elements((payload, 0, len(payload))):
         if identifier != SEGMENT_ID:
@@ -270,11 +292,14 @@ def _original_frame_timestamps(payload):
                 if cluster_timestamp is None:
                     raise ValueError("The original fixture DTS block needs its explicit cluster anchor")
                 lacing = payload[value + 3] & 6
-                if lacing not in (0, 4):
-                    raise ValueError("Only known original fixed/no-lace fixtures have a clock guide")
-                count = payload[value + 4] + 1 if lacing == 4 else 1
+                if lacing not in (0, 4) and not (require_ebml and lacing == 6):
+                    raise ValueError("Unexpected lace type in the DTS clock guide")
+                found_ebml |= lacing == 6
+                count = payload[value + 4] + 1 if lacing else 1
                 anchor = cluster_timestamp + int.from_bytes(payload[value + 1:value + 3], "big", signed=True)
                 timestamps.extend(format(Decimal(anchor) + frame * duration_milliseconds, "f") for frame in range(count))
     if len(timestamps) != len(DTS_FRAMES_BASE64) * FRAME_REPETITIONS:
         raise ValueError("The original DTS clock guide must account for every original frame")
+    if require_ebml and not found_ebml:
+        raise ValueError("Variable DTS fixture must contain an EBML lace")
     return timestamps

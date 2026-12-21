@@ -10,7 +10,6 @@ using MovieSift.Application.Appearance;
 using MovieSift.Desktop.Appearance;
 using MovieSift.Desktop.ViewModels;
 using MovieSift.Desktop.Views;
-using Serilog;
 using Xunit;
 
 namespace MovieSift.Desktop.Tests;
@@ -289,8 +288,6 @@ public sealed class WorkspaceInputQualityTests
     [AvaloniaFact]
     public async Task EscapeFromAppearancePreservesTheSamePendingSaveAndReview()
     {
-        var fixture = new BatchViewModelFixture();
-        await fixture.PrepareAsync();
         var entered = BatchViewModelFixture.Signal();
         var release = new TaskCompletionSource<AppearanceSaveResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var store = new AppearanceUiStore
@@ -301,9 +298,10 @@ public sealed class WorkspaceInputQualityTests
                 return release.Task;
             }
         };
-        var editor = new AppearanceViewModel(new(store, fixture.Localization, new(Avalonia.Application.Current)));
-        using var logger = new LoggerConfiguration().CreateLogger();
-        var shell = new MainViewModel(new(fixture.Settings, fixture.Outputs, fixture.Localization, true, logger, fixture.Batch, editor));
+        var fixture = new BatchViewModelFixture(appearanceStore: store);
+        await fixture.PrepareAsync();
+        var editor = fixture.Appearance;
+        var shell = fixture.Main;
         var window = new MainWindow { DataContext = shell, Width = 1040, Height = 800 };
         window.Show();
 

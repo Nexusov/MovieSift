@@ -264,23 +264,46 @@ internal sealed class UpdateFilePermissions
         if (!current.AreAccessRulesProtected ||
             !Equals(windows!.GetOwner(typeof(SecurityIdentifier)), current.GetOwner(typeof(SecurityIdentifier))) ||
             !Equals(windows.GetGroup(typeof(SecurityIdentifier)), current.GetGroup(typeof(SecurityIdentifier))) ||
-            !AccessBytes(windows).AsSpan().SequenceEqual(AccessBytes(current)))
+            !SameAccessRules(AccessRules(windows), AccessRules(current)))
         {
             throw Unsupported("The update cannot preserve the owner, group and access ACL of portable data.");
         }
     }
 
     [SupportedOSPlatform("windows")]
-    private static byte[] AccessBytes(FileSystemSecurity permissions)
+    private static RawAcl? AccessRules(FileSystemSecurity permissions)
     {
-        var acl = new RawSecurityDescriptor(permissions.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl;
-        if (acl is null)
+        return new RawSecurityDescriptor(permissions.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl;
+    }
+
+    /// <summary>Windows may reorder ordinary grants on creation. Never normalize a deny, callback or inherited ACE.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static bool SameAccessRules(RawAcl? expected, RawAcl? actual)
+    {
+        if (expected is null || actual is null)
         {
-            return [];
+            return expected is null && actual is null;
         }
-        var bytes = new byte[acl.BinaryLength];
-        acl.GetBinaryForm(bytes, 0);
-        return bytes;
+
+        if (expected.Revision != actual.Revision || expected.Count != actual.Count)
+        {
+            return false;
+        }
+
+        if (expected.Cast<GenericAce>().SequenceEqual(actual.Cast<GenericAce>()))
+        {
+            return true;
+        }
+
+        static bool OrdinaryGrant(GenericAce ace) => ace is CommonAce { AceType: AceType.AccessAllowed, IsInherited: false };
+
+        if (!expected.Cast<GenericAce>().All(OrdinaryGrant) || !actual.Cast<GenericAce>().All(OrdinaryGrant))
+        {
+            return false;
+        }
+
+        var counts = expected.Cast<GenericAce>().CountBy(ace => ace).ToDictionary();
+        return actual.Cast<GenericAce>().CountBy(ace => ace).All(pair => counts.GetValueOrDefault(pair.Key) == pair.Value);
     }
 
     private static UpdateException Unsupported(string message) => new(UpdateErrorCode.UnsupportedInstallation, message);

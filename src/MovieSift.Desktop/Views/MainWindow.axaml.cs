@@ -488,7 +488,7 @@ public sealed partial class MainWindow : Window
         {
             if (DataContext is MainViewModel viewModel)
             {
-                await viewModel.Languages.ShutdownAsync();
+                await viewModel.ShutdownAsync();
             }
 
             shutdownCompleted = true;

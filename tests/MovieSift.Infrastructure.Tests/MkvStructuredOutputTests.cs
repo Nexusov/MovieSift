@@ -11,6 +11,33 @@ namespace MovieSift.Infrastructure.Tests;
 /// <summary>Checks malformed structured output and semantic metadata policies independently of worker timing.</summary>
 public sealed class MkvStructuredOutputTests
 {
+    [Theory]
+    [InlineData(12, "Start", true)]
+    [InlineData(11, "Start", false)]
+    [InlineData(12, "Changed", false)]
+    public void RegeneratedChapterIdsRequireUnambiguousTargetsAndUnchangedContent(int secondUid, string title, bool valid)
+    {
+        var source = XDocument.Parse("""
+            <Chapters><EditionEntry><EditionUID>9</EditionUID>
+            <ChapterAtom><ChapterUID>1</ChapterUID><ChapterDisplay><ChapterString>Start</ChapterString></ChapterDisplay></ChapterAtom>
+            <ChapterAtom><ChapterUID>2</ChapterUID></ChapterAtom></EditionEntry></Chapters>
+            """);
+        var candidate = new XDocument(source);
+        candidate.Descendants("EditionUID").Single().Value = "10";
+        candidate.Descendants("ChapterUID").First().Value = "11";
+        candidate.Descendants("ChapterUID").Last().SetValue(secondUid);
+        candidate.Descendants("ChapterString").Single().Value = title;
+        var tags = XDocument.Parse("<Tags><Tag><Targets><EditionUID>9</EditionUID><ChapterUID>2</ChapterUID></Targets></Tag></Tags>");
+        Assert.Equal(valid, MkvMetadataXml.MatchChapters(new(source, candidate), tags));
+
+        if (valid)
+        {
+            Assert.Equal("10", tags.Descendants("EditionUID").Single().Value);
+            Assert.Equal("12", tags.Descendants("ChapterUID").Single().Value);
+            Assert.Equal("2", source.Descendants("ChapterUID").Last().Value);
+        }
+    }
+
     private const string MinimalIdentification = """
         {"identification_format_version":20,"attachments":[],"chapters":[],"global_tags":[],"track_tags":[],
         "container":{"recognized":true,"supported":true,"type":"Matroska","properties":{}},

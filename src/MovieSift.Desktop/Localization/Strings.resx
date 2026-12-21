@@ -485,4 +485,7 @@
   <data name="BatchNewHelp" xml:space="preserve"><value>Start an empty list. Files already created stay on disk</value></data>
   <data name="TrackSizeHelp" xml:space="preserve"><value>Container-reported or bitrate-based sizes may be approximate. Exact sizes require reading every payload</value></data>
   <data name="InterruptedInputProjectionPath" xml:space="preserve"><value>Temporary input copy: {0}</value></data>
+  <data name="DispositionDub" xml:space="preserve"><value>dubbed</value></data>
+  <data name="DispositionCaptions" xml:space="preserve"><value>captions</value></data>
+  <data name="ErrorReasonDtsTiming" xml:space="preserve"><value>The DTS audio timing cannot be preserved safely. Keep the original file</value></data>
 </root>

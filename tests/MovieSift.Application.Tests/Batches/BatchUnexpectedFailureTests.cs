@@ -37,11 +37,10 @@ public sealed class BatchUnexpectedFailureTests
         await AssertCannotRestartOrEraseEvidenceAsync(harness);
     }
 
-    /// <summary>Stops after an escaped remux, verification, or cleanup failure without starting the next file.</summary>
+    /// <summary>Stops after an escaped remux or verification failure without starting the next file.</summary>
     [Theory]
     [InlineData("remux")]
     [InlineData("verification")]
-    [InlineData("cleanup")]
     public async Task UnexpectedJobFailureStopsDispatchWithoutAnotherCleanup(string boundary)
     {
         var harness = new BatchTestHarness();
@@ -55,9 +54,6 @@ public sealed class BatchUnexpectedFailureTests
             case "verification":
                 harness.OnVerify = _ => throw new InvalidOperationException(UnexpectedDiagnostic);
                 break;
-            case "cleanup":
-                harness.OnCleanup = _ => throw new InvalidOperationException(UnexpectedDiagnostic);
-                break;
         }
 
         var stopped = await harness.Coordinator.RunAsync(new(review.Id, CancellationToken: TestContext.Current.CancellationToken));
@@ -67,11 +63,66 @@ public sealed class BatchUnexpectedFailureTests
         Assert.Single(harness.RemuxedPaths);
         Assert.Single(harness.Reservations);
         Assert.Equal(1, harness.CleanupCalls);
-        Assert.Equal(boundary == "cleanup" ? 1 : 0, harness.PublishedPaths.Count);
+        Assert.Empty(harness.PublishedPaths);
         await AssertCannotRestartOrEraseEvidenceAsync(harness);
     }
 
-    /// <summary>Preserves the original warning result when explicit publication or discard escapes unexpectedly.</summary>
+    /// <summary>Never restores a published file or starts a sibling when cleanup throws after either publication path.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnexpectedCleanupAfterPublicationKeepsResultAndBlocksDispatch(bool warning)
+    {
+        var harness = new BatchTestHarness();
+        var review = await harness.PrepareAsync();
+        harness.OnCleanup = _ => throw new InvalidOperationException(UnexpectedDiagnostic);
+        var first = harness.Session.Snapshot.Items[0];
+        harness.ExitCodes[first.SourcePath] = warning ? 1 : 0;
+        var stopped = await harness.Coordinator.RunAsync(new(review.Id, CancellationToken: TestContext.Current.CancellationToken));
+
+        if (warning)
+        {
+            Assert.Equal(BatchItemState.AwaitingWarningReview, stopped.Items[0].State);
+            stopped = await harness.Coordinator.PublishWarningsAsync(new(first.Id, TestContext.Current.CancellationToken));
+        }
+
+        Assert.Equal(BatchPhase.Paused, stopped.Phase);
+        Assert.Equal(BatchPauseReason.CleanupRequired, stopped.PauseReason);
+        Assert.True(stopped.HasSafetyBlock);
+        Assert.Null(stopped.Review);
+        Assert.Equal(BatchItemState.Completed, stopped.Items[0].State);
+        var result = Assert.IsType<JobResult>(stopped.Items[0].Result);
+        Assert.Equal(JobPhase.Completed, result.Phase);
+        Assert.Equal(Assert.Single(harness.PublishedPaths), result.PublishedPath);
+        Assert.Equal(80, result.OutputLength);
+        Assert.Contains(UnexpectedDiagnostic, Assert.Single(result.CleanupIssues).Detail, StringComparison.Ordinal);
+        Assert.Equal(BatchItemState.Ready, stopped.Items[1].State);
+        Assert.Equal(stopped.Items[1].SourcePath, Assert.Single(harness.Session.CaptureQueueList().Entries).SourcePath);
+        Assert.Single(harness.RemuxedPaths);
+        Assert.Single(harness.Reservations);
+        Assert.Equal(1, harness.CleanupCalls);
+        await AssertCannotRestartOrEraseEvidenceAsync(harness);
+    }
+
+    /// <summary>Checks that synchronous filesystem reads cannot block the caller before Review returns its task.</summary>
+    [Fact]
+    public async Task ReviewChecksSourceOffCallerThread()
+    {
+        var harness = new BatchTestHarness(1);
+        await harness.Coordinator.InspectPendingAsync(TestContext.Current.CancellationToken);
+        harness.ConfigureSelection(harness.Session.Snapshot.Items[0]);
+        using var onCaller = new ThreadLocal<bool>();
+        bool? readOnCaller = null;
+        harness.OnReadRevision = () => readOnCaller = onCaller.Value;
+        onCaller.Value = true;
+        var review = harness.Coordinator.ReviewSelectionsAsync(new(harness.Session.Snapshot.Revision, [], TestContext.Current.CancellationToken));
+        onCaller.Value = false;
+
+        Assert.NotNull((await review).Review);
+        Assert.False(readOnCaller);
+    }
+
+    /// <summary>Preserves warning evidence when explicit publication or discard fails unexpectedly.</summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -99,8 +150,22 @@ public sealed class BatchUnexpectedFailureTests
             ? await harness.Coordinator.PublishWarningsAsync(request)
             : await harness.Coordinator.DiscardWarningsAsync(request);
 
-        AssertUnknownOwnership(stopped);
-        Assert.Same(first.Result, stopped.Items[0].Result);
+        if (publish)
+        {
+            AssertUnknownOwnership(stopped);
+            Assert.Same(first.Result, stopped.Items[0].Result);
+        }
+        else
+        {
+            Assert.Equal(BatchPauseReason.CleanupRequired, stopped.PauseReason);
+            Assert.True(stopped.HasSafetyBlock);
+            var discarded = Assert.IsType<JobResult>(stopped.Items[0].Result);
+            Assert.Equal(JobPhase.Cancelled, discarded.Phase);
+            Assert.Same(first.Result!.Tool, discarded.Tool);
+            Assert.Same(first.Result.Verification, discarded.Verification);
+            Assert.Contains(UnexpectedDiagnostic, Assert.Single(discarded.CleanupIssues).Detail, StringComparison.Ordinal);
+        }
+
         Assert.Equal(BatchItemState.Ready, stopped.Items[1].State);
         Assert.Single(harness.RemuxedPaths);
         Assert.Empty(harness.PublishedPaths);

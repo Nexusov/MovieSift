@@ -15,7 +15,8 @@ The bundled backends are MKVToolNix **102.0** and FFmpeg/ffprobe **9.0.2-MovieSi
 | --- | --- |
 | Video, selected audio and subtitles | Retained mapping and order, codec/known properties, titles, languages and supported flags |
 | Container title | Inspected title |
-| Chapters | Supported ordinary chapter content, compared as structured XML rather than counts alone |
+| Chapters | Ordinary edition and chapter content, hierarchy and order. Regenerated chapter/edition UIDs require a one-to-one mapping, including corresponding tag references |
+| SubRip | Preserve spaces in text subtitles. Compare the extracted `S_TEXT/UTF8` cue files including text and timing |
 | User tags | Supported global and retained-track tags, with track references checked against the retained mapping |
 | Attachments | Supported fonts/artwork and other attachments, including after subtitle removal; order, UID, name, description, MIME type and size |
 | Timing | Every retained track's frame count and timestamps, known duration properties and the extractor's terminal boundary; **1 ms** timestamp tolerance for Matroska rounding |
@@ -26,27 +27,35 @@ Routine MKV verification does **not** compare every encoded payload or attachmen
 
 Remuxing changes layout, indexes, writing-application metadata and track numbers. Whole-file byte equality is not expected. Total duration may shorten when the longest track is removed; verification follows retained content instead.
 
-Track UIDs may change for inputs identified as written by MakeMKV; other inputs must retain them. Actual retained tracks and tag references are mapped explicitly. New track-statistics tags are disabled. Existing statistics tags remain checked; if the backend drops a required property, verification fails.
+Track UIDs may change for inputs identified as written by MakeMKV; other inputs must retain them. Actual retained tracks and tag references are mapped explicitly. New track-statistics tags are disabled. The muxer explicitly retains existing track statistics and verification checks them; if the backend drops a required property, verification fails.
 
 Track, chapter and tag comparisons recognize registered language aliases such as `ger`/`deu`/`de` and `fre`/`fra`/`fr`. Regional/script/private suffixes and unknown values remain exact. Original metadata is not rewritten from system culture data; an absent IETF language field may appear only as an equivalent registered plain code.
 
 ### AAC timing exception
 
-An absent AAC `DefaultDuration` may be added only when unchanged codec configuration proves ordinary AAC-LC object type 2, **1,024 samples per frame**, a supported sampling-rate index matching the track rate, supported channel configuration and zero general-audio extension flags. Only zero padding or the recognized SBR-disabled sync extension is allowed. Duration must equal `1024 × 1,000,000,000 / sample rate`, within **1 ns** of integer rounding.
+An absent AAC `DefaultDuration` may be added only when unchanged codec configuration proves ordinary AAC-LC object type 2, **1,024 samples per frame**, a supported sampling-rate index matching the track rate, supported channel configuration and zero general-audio extension flags. Only zero padding or the recognized SBR-disabled sync extension is allowed. Duration must equal `1024 Г— 1,000,000,000 / sample rate`, within **1 ns** of integer rounding.
 
 The extractor appends a synthetic boundary after actual frame timestamps. If the source boundary duplicates its last frame timestamp, that boundary alone may gain the proven duration above, within the same 1 ms tolerance. Actual frames remain checked. This does not permit HE-AAC, 960-sample frames, changed configuration or changes to a known duration; some ordinary AAC files therefore fail verification.
 
+### AC-3 and Opus
+
+For ordinary 48 kHz AC-3 without a declared default duration, a newly inferred **32 ms** duration requires evidence from every source SimpleBlock frame. Verification checks the sync word, bitstream ID 8, rate code, encoded frame length, 1,536-sample clock and timestamps. Other inferred durations remain unsupported.
+
+When DTS passthrough drops a retained Opus track’s codec delay, MovieSift reapplies the inspected positive delay by output ordinal on the separate candidate. The job still checks the final track mapping, properties and timestamps before publication.
+
 ### Legacy DTS preparation and timing
 
-The ordinary DTS packetizer can infer missing headers and reconstruct a continuous sample clock, changing explicitly anchored overlapping laces. Retained DTS therefore uses MKVToolNix's native Matroska passthrough packetizer. When a retained DTS track lacks `DefaultDuration`, the job first reserves a separate app-local input copy under its existing ownership journal. Only that copy is edited with the matching pinned `mkvpropedit`; the original remains read-only, including in Replace mode.
+The ordinary DTS packetizer can infer missing headers and reconstruct a continuous sample clock, changing explicitly anchored overlapping laces. Retained DTS therefore uses MKVToolNix's native Matroska passthrough packetizer. When a retained DTS track lacks `DefaultDuration`, the job first reserves a separate app-local input copy under its existing ownership journal. The matching pinned `mkvpropedit` writes DTS durations only to that copy. The original remains read-only until successful publication in Replace mode.
 
 Only a missing `DefaultDuration` may be added, after independent source/candidate core-header evidence. Its value must equal the rounded samples-per-frame/rate in integer nanoseconds. Missing `BitDepth` remains missing; existing duration, precision and other properties remain strict. No audio is decoded or re-encoded.
 
 The inspection reader examines at most **4,096 elements**, **256 KiB** of headers/prefixes and the first **64 MiB** of file offsets, supporting ordinary Matroska lacing. Unrecognized first blocks/encodings or exhausted bounds provide no exception authority. It does not decode audio or claim full payload equality.
 
-Before copying, a bounded read-only pass validates every affected source core frame and its SimpleBlock layout. Supported frames are un-laced or fixed-laced ordinary 16-bit big/little-endian DTS core, with consistent sample rate, samples per frame, channels and frame size. Valid per-frame PCM precision may vary. Unsupported layouts, inconsistent frames or exhausted bounds fail preparation without starting remux. The pass is bounded to **10,000,000 elements/frames**, **128 MiB** of read headers/prefixes and four nesting levels.
+Before copying, one bounded read-only pass checks all affected DTS tracks. The reader accepts unlaced, fixed, EBML and Xiph lacing for ordinary 16-bit big/little-endian DTS core. Each frame length must match its own header. Frame length and valid PCM precision may vary while sample rate, samples per frame and channel count remain constant.
 
-For a missing default, the pinned extractor repeats a SimpleBlock anchor for every laced frame. Verification independently reconstructs those intra-lace offsets from the proven frame duration and corroborates every original extractor line, block anchor, signed offset, frame length and count. Its sorted streaming reference is bounded to **4,096** pending frames; unsupported references retain the strict original comparison. Every candidate frame/count remains checked with the existing **1 ms** tolerance. Only the duplicated unknown terminal boundary may gain the proven intrinsic duration, as for AAC.
+During verification the reader checks the original again, including any eligible AC-3 tracks, and compares extractor timestamps against every block anchor. It reconstructs intra-lace times from the validated frame clock. Only a duplicated unknown terminal boundary may gain the intrinsic duration. Actual timestamps use a decimal **1 ms** tolerance, including the exact boundary.
+
+Each pass allows up to 64 target tracks, 10,000,000 elements, 10,000,000 frames, 128 MiB of inspected headers/prefixes, four nesting levels, 4,096 bytes per block header and 4,096 pending timestamps per track. Unsupported structures, contradictory evidence and exhausted bounds stop the operation.
 
 Projected-input remux uses a **100,000 ns** timestamp scale to avoid double rounding when the backend re-laces frames; it does not normalize timestamps or fill source gaps. Known durations, other metadata and known terminal boundaries remain strict. The native header editor and remux share the existing owned-process cancellation/reaping and cleanup lifecycle. Preparation needs an additional source-sized allocation plus **16 MiB** growth headroom on the portable data volume; if candidate and projection share a volume, both allocations are counted. The UI reports a separate preparation stage. Restart does not authorize deleting an unresolved projection that may still be in use.
 
@@ -63,7 +72,7 @@ Identification warnings prevent processing. Inspection cannot detect every priva
 
 ## MP4 preservation
 
-Supported files are self-contained, unencrypted and nonfragmented, with one `moov` and a major brand of `isom`, `iso2`–`iso6`, `mp41`, `mp42` or `avc1`. Header inspection must agree with ffprobe; its general MOV/MP4 label is insufficient.
+Supported files are self-contained, unencrypted and nonfragmented, with one `moov` and a major brand of `isom`, `iso2`вЂ“`iso6`, `mp41`, `mp42` or `avc1`. Header inspection must agree with ffprobe; its general MOV/MP4 label is insufficient.
 
 | Content | Preserved and checked for each result |
 | --- | --- |
@@ -74,6 +83,8 @@ Supported files are self-contained, unencrypted and nonfragmented, with one `moo
 | Flags | Supported default/forced/role flags and ordinary enabled/in-movie/in-preview flags; removing default audio does not promote another track |
 | Chapters and metadata | Ordinary rate-one chapter boundaries/titles, container title, supported common iTunes-style text/numeric tags and track metadata |
 | Artwork | JPEG/PNG cover streams are always kept; encoded bytes, codec properties and flags are checked. Artwork has no independent timed presentation. |
+
+Every ordinary track header must match exactly one probe stream by container ID and supported sample entry. Cover art is checked separately. Stream indexes must be unique, including chapter streams.
 
 One distinct referenced QuickTime text chapter track is supported as chapter metadata, not a removable subtitle. Several streams may reference that same track; multiple distinct chapter tracks are rejected. Chapter IDs and QuickTime/Nero representation may change while preserving the checked content.
 

@@ -39,7 +39,8 @@ internal sealed class BatchViewModelFixture
 
     /// <summary>Shares one job coordinator for every file in the unified workspace.</summary>
     public BatchViewModelFixture(IRulePresetStore? presetStore = null, IQueueListStore? queueStore = null, bool initializeQueue = true,
-        ITranslationPackStore? translationPacks = null, IOutputPreferencesStore? outputPreferences = null, ILogger? logger = null)
+        ITranslationPackStore? translationPacks = null, IOutputPreferencesStore? outputPreferences = null, ILogger? logger = null,
+        IAppearanceStore? appearanceStore = null)
     {
         Dialogs = new(Backend.Inspections.Keys.ToArray());
         Discovery = new(Backend.Inspections.Values.Select(inspection => inspection.Source).ToImmutableArray());
@@ -48,7 +49,7 @@ internal sealed class BatchViewModelFixture
         Coordinator = new(Session, new InspectionService(Backend, SourceAccess), jobs, SourceAccess);
         logger ??= new LoggerConfiguration().CreateLogger();
         Batch = new(new(Session, Coordinator, Discovery, Dialogs, Localization, true, logger, new(presetStore ?? PresetStore), queueStore ?? QueueStore, outputPreferences));
-        Appearance = new(new(new WorkspaceAppearanceStore(), Localization, new AppearanceApplier(Avalonia.Application.Current)));
+        Appearance = new(new(appearanceStore ?? new WorkspaceAppearanceStore(), Localization, new AppearanceApplier(Avalonia.Application.Current)));
         Main = new(new(Settings, Outputs, Localization, true, logger, Batch, Appearance, TranslationPacks: translationPacks));
 
         QueueInitialization = initializeQueue ? Batch.Recovery.InitializeAsync() : Task.CompletedTask;
@@ -173,7 +174,7 @@ internal sealed class BatchUiBackend : IMediaBackend
     public BatchUiBackend()
     {
         var firstPath = Path.Combine(Path.GetTempPath(), "MovieSift batch UI source", "episode A.mkv");
-        var secondPath = Path.Combine(Path.GetTempPath(), "MovieSift batch UI source", "episode Б.mkv");
+        var secondPath = Path.Combine(Path.GetTempPath(), "MovieSift batch UI source", "episode Р‘.mkv");
         Inspections.Add(firstPath, new(new(firstPath, "episode-A", 1000, 1), new("MKVToolNix", "102.0", 20),
             [Track(new(0, TrackKind.Video, "Video A")), Track(new(1, TrackKind.Audio, "Audio A default", true)),
                 Track(new(2, TrackKind.Audio, "Audio A other")), Track(new(3, TrackKind.Subtitles, "Subtitle A"))], [], "First", false, false));

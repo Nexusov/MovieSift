@@ -36,8 +36,16 @@ internal static class Mp4Probe
     };
     private static readonly HashSet<string> StreamTagNames = new(StringComparer.Ordinal)
         { "language", "handler_name", "title", "name", "encoder", "vendor_id", "creation_time" };
-    private static readonly HashSet<string> PermittedDispositions = new(StringComparer.Ordinal)
-        { "default", "forced", "attached_pic", "hearing_impaired", "visual_impaired", "descriptions", "captions", "dub", "original", "comment" };
+    private static readonly Dictionary<string, TrackDisposition> SemanticDispositions = new(StringComparer.Ordinal)
+    {
+        ["hearing_impaired"] = TrackDisposition.HearingImpaired,
+        ["visual_impaired"] = TrackDisposition.VisualImpaired,
+        ["descriptions"] = TrackDisposition.TextDescriptions,
+        ["original"] = TrackDisposition.Original,
+        ["comment"] = TrackDisposition.Commentary,
+        ["dub"] = TrackDisposition.Dub,
+        ["captions"] = TrackDisposition.Captions,
+    };
 
     /// <summary>Requires actual box/probe agreement and refuses unrepresentable streams or metadata before planning.</summary>
     internal static MediaInspection Parse(Mp4ProbeRequest request)
@@ -70,18 +78,26 @@ internal static class Mp4Probe
             var chapters = ReadChapters(root);
             ValidateNeroChapters(request.Structure.NeroChapters, chapters);
             var parsedTracks = ImmutableArray.CreateBuilder<MediaTrack>();
-            var chapterStreams = 0;
+            var remainingHeaders = request.Structure.Tracks.ToDictionary(track => track.Id);
+            var indexes = new HashSet<int>();
 
             foreach (var stream in streams.EnumerateArray())
             {
+                var index = stream.GetProperty("index").GetInt32();
+
+                if (index < 0 || !indexes.Add(index))
+                {
+                    throw Invalid("MP4 stream indexes must be unique and nonnegative.");
+                }
+
                 var containerId = ContainerIdentifier(stream);
                 var codecType = Text(stream, "codec_type");
 
                 if (codecType == "data" && request.Structure.ChapterTrackIds.Contains(containerId))
                 {
-                    var chapterHeader = request.Structure.Tracks.Single(track => track.Id == containerId);
                     var validChapter = Text(stream, "codec_name") == "bin_data" && Text(stream, "codec_tag_string") == "text"
-                        && chapterHeader.SampleEntry == "text" && chapters.Length != 0
+                        && remainingHeaders.Remove(containerId, out var chapterHeader) && chapterHeader.SampleEntry == "text"
+                        && chapters.Length != 0
                         && Scalar(stream.GetProperty("nb_frames")) == chapters.Length.ToString(CultureInfo.InvariantCulture);
 
                     if (!validChapter)
@@ -89,19 +105,32 @@ internal static class Mp4Probe
                         throw Unsupported("The referenced MP4 chapter track is not an ordinary text chapter representation.");
                     }
 
-                    chapterStreams++;
                     continue;
                 }
 
-                parsedTracks.Add(ReadTrack(stream, request.Structure));
+                var dispositions = ReadDispositions(stream);
+                Mp4TrackHeader? header = null;
+
+                // Cover images are synthesized from covr entries and have no corresponding trak box.
+                if (dispositions["attached_pic"] == "0" &&
+                    (request.Structure.ChapterTrackIds.Contains(containerId) || !remainingHeaders.Remove(containerId, out header)))
+                {
+                    throw Invalid("An MP4 stream has no unique matching media track header.");
+                }
+
+                parsedTracks.Add(ReadTrack(stream, index, containerId, header, dispositions));
+            }
+
+            if (remainingHeaders.Count != 0)
+            {
+                throw Invalid("The MP4 probe omitted one or more container tracks.");
             }
 
             var tracks = parsedTracks.ToImmutable();
             var actualArtwork = tracks.Where(track => track.Properties["attached_pic"] == "1").Select(track => track.Codec);
             var expectedArtwork = request.Structure.ArtworkCodecs.IsDefault ? [] : request.Structure.ArtworkCodecs;
             var invalidTracks = tracks.IsEmpty || !tracks.Any(track => track.Kind == TrackKind.Video && track.Properties["attached_pic"] == "0")
-                || tracks.Select(track => track.Id).Distinct().Count() != tracks.Length
-                || chapterStreams != request.Structure.ChapterTrackIds.Count || !actualArtwork.SequenceEqual(expectedArtwork);
+                || !actualArtwork.SequenceEqual(expectedArtwork);
 
             if (invalidTracks)
             {
@@ -178,13 +207,12 @@ internal static class Mp4Probe
     }
 
     /// <summary>Maps the actual supported stream and effective flags; attached artwork remains an always-retained video stream.</summary>
-    private static MediaTrack ReadTrack(JsonElement stream, Mp4Structure structure)
+    private static MediaTrack ReadTrack(JsonElement stream, int identifier, uint containerId, Mp4TrackHeader? header,
+        ImmutableDictionary<string, string> dispositions)
     {
-        var identifier = stream.GetProperty("index").GetInt32();
         var codec = Text(stream, "codec_name");
         var codecType = Text(stream, "codec_type");
-        var dispositions = ReadDispositions(stream);
-        var artwork = dispositions.GetValueOrDefault("attached_pic") == "1";
+        var artwork = header is null;
         var kind = codecType switch
         {
             "video" => TrackKind.Video,
@@ -192,24 +220,18 @@ internal static class Mp4Probe
             "subtitle" => TrackKind.Subtitles,
             _ => throw Unsupported($"Unsupported MP4 timed stream type: {codecType}.")
         };
-        var supportedCodec = (kind, codec, artwork) switch
+        var sampleEntry = (kind, codec, artwork) switch
         {
-            (TrackKind.Video, "h264", false) or (TrackKind.Video, "mjpeg" or "png", true)
-                or (TrackKind.Audio, "aac", false) or (TrackKind.Subtitles, "mov_text", false) => true,
-            _ => false,
+            (TrackKind.Video, "h264", false) => "avc1",
+            (TrackKind.Audio, "aac", false) => "mp4a",
+            (TrackKind.Subtitles, "mov_text", false) => "tx3g",
+            (TrackKind.Video, "mjpeg" or "png", true) => null,
+            _ => throw Unsupported($"Unsupported MP4 codec/artwork representation: {codecType}/{codec}."),
         };
 
-        if (identifier < 0 || !supportedCodec)
+        if (header is not null && (header.SampleEntry != sampleEntry || Text(stream, "codec_tag_string") != sampleEntry))
         {
-            throw Unsupported($"Unsupported MP4 codec/artwork representation: {codecType}/{codec}.");
-        }
-
-        var containerId = ContainerIdentifier(stream);
-        var header = structure.Tracks.SingleOrDefault(track => track.Id == containerId);
-
-        if (!artwork && header is null)
-        {
-            throw Invalid("An MP4 media stream has no corresponding container track header.");
+            throw Invalid("The MP4 sample entry and probed stream type or codec tag disagree.");
         }
 
         var enabled = artwork || (header!.Flags & 1) != 0;
@@ -272,7 +294,8 @@ internal static class Mp4Probe
             tags.GetValueOrDefault("title", tags.GetValueOrDefault("name", string.Empty)),
             kind == TrackKind.Audio ? stream.GetProperty("channels").GetInt32() : null,
             dispositions.GetValueOrDefault("default") == "1", dispositions.GetValueOrDefault("forced") == "1", enabled,
-            properties.ToImmutable(), SemanticDispositions(dispositions), EstimatePayloadSize(stream));
+            properties.ToImmutable(), SemanticDispositions.Where(pair => dispositions.GetValueOrDefault(pair.Key) == "1")
+                .Select(pair => pair.Value).ToImmutableArray(), EstimatePayloadSize(stream));
     }
 
     /// <summary>Uses existing bounded probe facts for a display estimate; no extra packets are read.</summary>
@@ -303,20 +326,6 @@ internal static class Mp4Probe
         return bytes > 0 ? new(bytes, TrackPayloadSizeKind.Estimated) : null;
     }
 
-    /// <summary>Projects the existing shared descriptive flags while retaining every admitted raw disposition in properties.</summary>
-    private static ImmutableArray<TrackDisposition> SemanticDispositions(ImmutableDictionary<string, string> dispositions)
-    {
-        var mappings = new[]
-        {
-            KeyValuePair.Create("hearing_impaired", TrackDisposition.HearingImpaired),
-            KeyValuePair.Create("visual_impaired", TrackDisposition.VisualImpaired),
-            KeyValuePair.Create("descriptions", TrackDisposition.TextDescriptions),
-            KeyValuePair.Create("original", TrackDisposition.Original),
-            KeyValuePair.Create("comment", TrackDisposition.Commentary),
-        };
-        return mappings.Where(mapping => dispositions.GetValueOrDefault(mapping.Key) == "1").Select(mapping => mapping.Value).ToImmutableArray();
-    }
-
     /// <summary>Retains only explicitly representable effective dispositions and rejects unknown true flags.</summary>
     private static ImmutableDictionary<string, string> ReadDispositions(JsonElement stream)
     {
@@ -330,12 +339,14 @@ internal static class Mp4Probe
         {
             var value = property.Value.GetInt32();
 
-            if (value is not (0 or 1) || value == 1 && !PermittedDispositions.Contains(property.Name))
+            var required = property.Name is "default" or "forced" or "attached_pic";
+
+            if (value is not (0 or 1) || value == 1 && !required && !SemanticDispositions.ContainsKey(property.Name))
             {
                 throw Unsupported($"Unsupported or malformed MP4 disposition: {property.Name}.");
             }
 
-            if (value != 0 || property.Name is "default" or "forced" or "attached_pic")
+            if (value != 0 || required)
             {
                 builder.Add(property.Name, value.ToString(CultureInfo.InvariantCulture));
             }

@@ -239,14 +239,47 @@ public sealed class WorkspaceQualityRegressionTests
         }
     }
 
+    /// <summary>The remembered output choice alone can require waiting on close.</summary>
+    [AvaloniaFact]
+    public async Task CloseWaitsForTheLastOutputPreferenceWrite()
+    {
+        var release = BatchViewModelFixture.Signal();
+        var store = new MemoryOutputPreferences { SaveGate = release.Task };
+        var fixture = new BatchViewModelFixture(outputPreferences: store);
+        await fixture.QueueInitialization;
+        var window = new MainWindow { DataContext = fixture.Main };
+        var closed = BatchViewModelFixture.Signal();
+        window.Closed += (_, _) => closed.TrySetResult();
+        window.Show();
+
+        try
+        {
+            fixture.Batch.OutputPreferences.RememberChoice = true;
+            Assert.True(fixture.Batch.OutputPreferences.IsSaving);
+            window.Close();
+            Assert.True(window.IsVisible);
+            Assert.False(fixture.Batch.CanRememberOutputChoice);
+            release.TrySetResult();
+            await BatchViewModelFixture.Await(closed.Task);
+            Assert.True(store.Value.Remember);
+            Assert.False(fixture.Batch.OutputPreferences.IsSaving);
+        }
+        finally
+        {
+            release.TrySetResult();
+            window.Close();
+        }
+    }
+
     private sealed class MemoryOutputPreferences : IOutputPreferencesStore
     {
         public OutputPreference Value { get; set; } = new(false, OutputMode.Copy);
+        public Task SaveGate { get; init; } = Task.CompletedTask;
         public Task<OutputPreference> LoadAsync(CancellationToken cancellationToken = default) => Task.FromResult(Value);
-        public Task SaveAsync(OutputPreference preference, CancellationToken cancellationToken = default)
+        public async Task SaveAsync(OutputPreference preference, CancellationToken cancellationToken = default)
         {
+            await SaveGate.WaitAsync(cancellationToken);
             Value = preference;
-            return Task.CompletedTask;
         }
     }
 }

@@ -41,10 +41,31 @@ public sealed partial class BatchViewModel
         HasCurrentReview ? Localization.Format(new("ReviewSummary",
             [FormatCount("ReviewChanged", ReviewedCopyCount), FormatCount("ReviewUnchanged", ReviewedNoChangeCount)])) :
         Localization[HasError ? "ReviewNeedsAttention" : "ReviewRequired"];
-    public string RunActionText => ReviewedCopyCount == 0 ? Localization["RunNoChanges"] :
-        Snapshot.Items.Any(item => item.Result?.PublishedPath is not null) ? Localization["RunContinue"] :
-        Snapshot.Review!.Items.Any(item => !item.Plan.IsNoChange && item.Plan.OutputMode == OutputMode.ReplaceSource)
-            ? FormatCount("RunReplacements", ReviewedCopyCount) : FormatCount("RunCopies", ReviewedCopyCount);
+    public string RunActionText
+    {
+        get
+        {
+            if (Snapshot.Review is not { } review || ReviewedCopyCount == 0)
+            {
+                return Localization["RunNoChanges"];
+            }
+
+            var replacements = review.Items.Count(item => !item.Plan.IsNoChange && item.Plan.OutputMode == OutputMode.ReplaceSource);
+
+            if (replacements > 0)
+            {
+                return FormatCount("RunReplacements", replacements);
+            }
+
+            return Snapshot.Items.Any(item => item.Result?.PublishedPath is not null)
+                ? Localization["RunContinue"] : FormatCount("RunCopies", ReviewedCopyCount);
+        }
+    }
+
+    public BatchItemViewModel? FailedJob => Snapshot.PauseReason == BatchPauseReason.ItemFailed
+        ? Items.FirstOrDefault(item => item.Included && item.Snapshot is { State: BatchItemState.Failed, Result.Failure: not null })
+        : null;
+    public bool HasFailedJob => FailedJob is not null;
 
     public bool IsReviewOpen
     {
@@ -105,8 +126,7 @@ public sealed partial class BatchViewModel
     /// <summary>Reconciles per-file review rows without replacing stable editors or manufacturing plan authority.</summary>
     private void RefreshReviewRows()
     {
-        var pending = Items.Where(item => item.Included &&
-            item.Snapshot.State is not (BatchItemState.Completed or BatchItemState.NoChange)).ToArray();
+        var pending = PendingOutputItems.ToArray();
         var liveIds = pending.Select(item => item.Id).ToHashSet();
 
         foreach (var removed in ReviewRows.Where(row => !liveIds.Contains(row.Item.Id)).ToArray())

@@ -170,20 +170,26 @@ public sealed class BatchQueueListTests
     }
 
     /// <summary>A post-publication presentation failure cannot turn a published file into a recoverable job.</summary>
-    [Fact]
-    public async Task CaptureExcludesFailedStateWhosePublicationAlreadySucceeded()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LateProgressFailureCannotMakePublishedRowRetryable(bool ioFailure)
     {
-        var harness = new BatchTestHarness(1);
+        var harness = new BatchTestHarness(2);
         var review = await harness.PrepareAsync();
-        var result = await harness.Coordinator.RunAsync(new(review.Id, new CompletedProgressFailure(),
+        var result = await harness.Coordinator.RunAsync(new(review.Id, new CompletedProgressFailure(ioFailure),
             TestContext.Current.CancellationToken));
-        var failed = Assert.Single(result.Items);
-        Assert.Equal(BatchItemState.Failed, failed.State);
-        Assert.Equal(ErrorCode.IoFailure, failed.Result!.Failure!.Code);
-        Assert.NotNull(failed.Result.PublishedPath);
-        Assert.Empty(harness.Session.CaptureQueueList().Entries);
+        var published = result.Items[0];
+        Assert.Equal(BatchPhase.Paused, result.Phase);
+        Assert.Equal(BatchPauseReason.ItemFailed, result.PauseReason);
+        Assert.Equal(BatchItemState.Completed, published.State);
+        Assert.Equal(ErrorCode.IoFailure, published.Result!.Failure!.Code);
+        Assert.NotNull(published.Result.PublishedPath);
+        Assert.Equal(result.Items[1].SourcePath, Assert.Single(harness.Session.CaptureQueueList().Entries).SourcePath);
         Assert.Single(harness.PublishedPaths);
         Assert.Equal(1, harness.CleanupCalls);
+        var resumed = await harness.Coordinator.ReviewSelectionsAsync(new(result.Revision, [], TestContext.Current.CancellationToken));
+        Assert.Equal(result.Items[1].Id, Assert.Single(resumed.Review!.Items).ItemId);
     }
 
     /// <summary>Leaves no-change rows out of recovery and performs no I/O while capturing a finished session.</summary>
@@ -370,14 +376,15 @@ public sealed class BatchQueueListTests
     }
 
     /// <summary>Fails only after actual controlled publication, without changing the recorded media-job result.</summary>
-    private sealed class CompletedProgressFailure : IProgress<BatchProgress>
+    private sealed class CompletedProgressFailure(bool ioFailure) : IProgress<BatchProgress>
     {
         /// <summary>Exercises the existing job owner's preservation of publication facts after a late consumer failure.</summary>
         public void Report(BatchProgress value)
         {
             if (value.Job.Phase == JobPhase.Completed)
             {
-                throw new IOException("Controlled post-publication presentation failure.");
+                const string message = "Controlled post-publication presentation failure.";
+                throw ioFailure ? new IOException(message) : new InvalidOperationException(message);
             }
         }
     }

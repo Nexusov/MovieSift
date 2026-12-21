@@ -485,4 +485,7 @@
   <data name="BatchNewHelp" xml:space="preserve"><value>Начать пустой список. Уже созданные файлы останутся на диске</value></data>
   <data name="TrackSizeHelp" xml:space="preserve"><value>Объём из метаданных или расчёт по битрейту может быть неточным. Точный размер требует чтения всех данных дорожки</value></data>
   <data name="InterruptedInputProjectionPath" xml:space="preserve"><value>Временная копия исходного файла: {0}</value></data>
+  <data name="DispositionDub" xml:space="preserve"><value>дубляж</value></data>
+  <data name="DispositionCaptions" xml:space="preserve"><value>субтитры с описанием звуков</value></data>
+  <data name="ErrorReasonDtsTiming" xml:space="preserve"><value>Не удаётся надёжно сохранить синхронизацию звука DTS. Сохраните исходный файл</value></data>
 </root>

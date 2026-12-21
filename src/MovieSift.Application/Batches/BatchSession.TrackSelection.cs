@@ -8,13 +8,7 @@ namespace MovieSift.Application.Batches;
 public sealed partial class BatchSession
 {
     /// <summary>Returns every actual occurrence in the included inspection union without mutating the session.</summary>
-    public BatchTrackProjection CreateTrackProjection()
-    {
-        lock (synchronization)
-        {
-            return BatchTrackProjectionBuilder.Build(snapshot);
-        }
-    }
+    public BatchTrackProjection CreateTrackProjection() => BatchTrackProjectionBuilder.Build(Snapshot);
 
     /// <summary>Atomically edits explicitly represented members after validating all captured identities.</summary>
     public BatchEditResult SetTrackSelection(BatchTrackSelectionRequest request)
@@ -30,83 +24,88 @@ public sealed partial class BatchSession
                 return new(false, DescribeResetFailure(failure));
             }
 
-            var invalidRequest = request.Projection.Revision != snapshot.Revision || request.Members.IsDefaultOrEmpty ||
-                request.Members.Select(member => (member.ItemId, member.Track.Id)).Distinct().Count() != request.Members.Length;
-
-            if (invalidRequest)
+            if (request.Projection.Revision != snapshot.Revision || request.Members.IsDefaultOrEmpty)
             {
                 return new(false, new(ErrorCode.StalePlan));
             }
 
-            foreach (var member in request.Members)
-            {
-                var item = snapshot.Items.FirstOrDefault(item => item.Id == member.ItemId);
-                var represented = request.Projection.Groups.SelectMany(group => group.Members)
-                    .Any(projected => ReferenceEquals(projected, member));
-                var staleMember = item is null || !item.Included || !ReferenceEquals(item.Inspection, member.Inspection) ||
-                    !member.Inspection.Tracks.Any(track => ReferenceEquals(track, member.Track)) ||
-                    item.CurrentRetainedTrackIds.Contains(member.Track.Id) != member.Keep;
+            var represented = request.Projection.Groups.SelectMany(group => group.Members)
+                .ToHashSet<BatchTrackMember>(ReferenceEqualityComparer.Instance);
+            var positions = snapshot.Items.Select((item, index) => (item.Id, index))
+                .ToDictionary(pair => pair.Id, pair => pair.index);
+            var items = snapshot.Items.ToBuilder();
+            var changed = false;
 
-                if (!represented || staleMember)
+            foreach (var edits in request.Members.GroupBy(member => member.ItemId))
+            {
+                if (!positions.TryGetValue(edits.Key, out var position))
                 {
                     return new(false, new(ErrorCode.StalePlan));
                 }
 
-                var lockedMember = !member.IsEditable || member.Track.Kind == TrackKind.Video ||
-                    item!.State is BatchItemState.Completed or BatchItemState.NoChange;
+                var item = items[position];
 
-                if (lockedMember)
+                if (!item.Included || item.Inspection is null)
                 {
-                    return new(false, new(ErrorCode.InvalidSelection));
-                }
-            }
-
-            var edits = request.Members.GroupBy(member => member.ItemId).ToDictionary(group => group.Key,
-                group => group.Select(member => member.Track.Id).ToHashSet());
-            var changed = false;
-            var items = snapshot.Items.Select(item =>
-            {
-                if (!edits.TryGetValue(item.Id, out var identifiers))
-                {
-                    return item;
+                    return new(false, new(ErrorCode.StalePlan));
                 }
 
-                var retained = item.CurrentRetainedTrackIds.ToHashSet();
+                var tracks = item.Inspection.Tracks.ToHashSet<MediaTrack>(ReferenceEqualityComparer.Instance);
+                var current = item.CurrentRetainedTrackIds;
+                var retained = current.ToHashSet();
+                var identifiers = new HashSet<int>();
+
+                foreach (var member in edits)
+                {
+                    var stale = !represented.Contains(member) || !ReferenceEquals(item.Inspection, member.Inspection) ||
+                        !tracks.Contains(member.Track) || !identifiers.Add(member.Track.Id) ||
+                        retained.Contains(member.Track.Id) != member.Keep;
+
+                    if (stale)
+                    {
+                        return new(false, new(ErrorCode.StalePlan));
+                    }
+
+                    if (!member.IsEditable || member.Track.Kind == TrackKind.Video ||
+                        item.State is BatchItemState.Completed or BatchItemState.NoChange)
+                    {
+                        return new(false, new(ErrorCode.InvalidSelection));
+                    }
+                }
 
                 if (request.Keep)
                 {
                     retained.UnionWith(identifiers);
                 }
-
-                if (!request.Keep)
+                else
                 {
                     retained.ExceptWith(identifiers);
                 }
 
-                var normalized = item.Inspection!.Tracks.Where(track => retained.Contains(track.Id))
+                var normalized = item.Inspection.Tracks.Where(track => retained.Contains(track.Id))
                     .Select(track => track.Id).ToImmutableArray();
 
-                if (normalized.SequenceEqual(item.CurrentRetainedTrackIds))
+                if (normalized.SequenceEqual(current))
                 {
-                    return item;
+                    continue;
                 }
 
                 changed = true;
-                return item with
+                items[position] = item with
                 {
                     RetainedTrackIds = normalized,
                     ApprovedPlan = null,
                     State = BatchItemState.NeedsReview,
                     Failure = null
                 };
-            }).ToImmutableArray();
+            }
 
             if (!changed)
             {
                 return new(true);
             }
 
-            updated = Edited(items);
+            updated = Edited(items.MoveToImmutable());
         }
 
         Changed?.Invoke(updated);

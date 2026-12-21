@@ -33,6 +33,8 @@ Use `build/generate-ffmpeg-fixture.py` with an explicitly provided matching enco
 
 The fixtures replace optional DTS `DefaultDuration` and `BitDepth` elements and affected CRCs with equal-length EBML Void; encoded payloads and offsets remain unchanged. They cover explicit frame times, fixed lacing, and a fixed lace whose second block anchor is shifted earlier by 32 ms, producing overlapping codec-derived frame times. PCM precedes DTS so the ordinary packaged workflow removes PCM and retains legacy DTS. Generated provenance includes an independent frame-clock guide from the original block anchors and the original encoder's 512 samples at 48 kHz.
 
+The variable-size case appends a single zero stuffing byte to every third 2,048-byte synthetic frame and adjusts that frame's DTS size field before muxing. The pinned muxer must produce EBML lacing. Extraction checks compare the result against this variable-size source. Controlled tests separately cover Xiph size descriptors, interleaved tracks and malformed boundaries.
+
 Copy and replacement cases exercise journal-owned input preparation with the pinned `mkvpropedit`, then native passthrough with finer container ticks. Output gains only the proven missing duration; missing bit depth remains missing. Tests compare retained video/DTS bytes, presentation timestamps with the unchanged 1 ms bound, metadata, source hashes and owned cleanup; a shifted-candidate negative control must still fail. No user media is included.
 
 ## Generated MP4 fixtures

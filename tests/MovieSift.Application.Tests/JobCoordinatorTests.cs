@@ -8,6 +8,32 @@ namespace MovieSift.Application.Tests;
 /// <summary>Verifies publication, warnings, cancellation and cleanup as separate evidence.</summary>
 public sealed class JobCoordinatorTests
 {
+    /// <summary>Pending cleanup evidence must not permanently consume the job coordinator's gate.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task UnexpectedCleanupDoesNotStrandGateAfterPublication(int exitCode)
+    {
+        var harness = new JobTestHarness { ExitCode = exitCode, OnCleanup = () => throw new InvalidOperationException("cleanup") };
+        var coordinator = harness.Coordinator;
+        var plan = harness.CreatePlan();
+        var result = await coordinator.RunAsync(new(plan));
+
+        if (exitCode == 1)
+        {
+            result = await coordinator.PublishWarningsAsync(new(plan.Id, TestContext.Current.CancellationToken));
+        }
+
+        Assert.Equal(plan.DestinationPath, result.PublishedPath);
+        Assert.Single(result.CleanupIssues);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var next = await coordinator.RunAsync(new(harness.CreatePlan(), CancellationToken: cancelled.Token));
+        Assert.Equal(ErrorCode.Cancelled, next.Failure?.Code);
+        Assert.Equal(1, harness.PublishCalls);
+        Assert.Equal(1, harness.CleanupCalls);
+    }
+
     /// <summary>A nonzero FFmpeg status remains a failure even when its numeric value equals MKVToolNix warnings.</summary>
     [Fact]
     public async Task BackendNormalizedFailureDoesNotEnterWarningReview()

@@ -26,6 +26,26 @@ VP8_RED = "MAIAnQEqEAAQAADAEiWgAnS6AfgB+AAEaAAA/vohl/93mrDTd/Wt//Wjn66J/rRz/1lYA
 VP8_BLUE = "8AEAnQEqEAAQAADAEiWgAnS6AfgABEwAAP7+ZqH/+tHP10T/Wjn/rRz/5SqLVNuKAAA="
 
 
+def write_opus_silence(path):
+    """Two seconds of 20 ms Opus silence, with an explicit 312-sample pre-skip."""
+    def page(number, flags, granule, packet):
+        header = struct.pack("<4sBBQIIIBB", b"OggS", 0, flags, granule, 4321, number, 0, 1, len(packet))
+        data = bytearray(header + packet)
+        crc = 0
+        for byte in data:
+            crc ^= byte << 24
+            for _ in range(8):
+                crc = ((crc << 1) ^ (0x04C11DB7 if crc & 0x80000000 else 0)) & 0xFFFFFFFF
+        struct.pack_into("<I", data, 22, crc)
+        return data
+
+    with path.open("wb") as output:
+        output.write(page(0, 2, 0, b"OpusHead" + struct.pack("<BBHIhB", 1, 2, 312, 48000, 0, 0)))
+        output.write(page(1, 0, 0, b"OpusTags" + struct.pack("<I", 3) + b"own" + bytes(4)))
+        for index in range(100):
+            output.write(page(index + 2, 4 if index == 99 else 0, (index + 1) * 960, bytes.fromhex("f8fffe")))
+
+
 def write_video(request):
     """Write a valid IVF stream containing independently decodable VP8 keyframes."""
     path, encoded_frame, frame_count = request
@@ -81,7 +101,7 @@ def main():
         '<EditionFlagHidden>0</EditionFlagHidden><EditionFlagDefault>1</EditionFlagDefault><EditionFlagOrdered>0</EditionFlagOrdered>'
         '<ChapterAtom><ChapterUID>4001</ChapterUID><ChapterTimeStart>00:00:00.000000000</ChapterTimeStart>'
         '<ChapterTimeEnd>00:00:01.000000000</ChapterTimeEnd><ChapterFlagHidden>0</ChapterFlagHidden>'
-        '<ChapterFlagEnabled>1</ChapterFlagEnabled><ChapterDisplay><ChapterString>Opening / Начало</ChapterString>'
+        '<ChapterFlagEnabled>1</ChapterFlagEnabled><ChapterDisplay><ChapterString>Opening / РќР°С‡Р°Р»Рѕ</ChapterString>'
         '<ChapterLanguage>eng</ChapterLanguage></ChapterDisplay></ChapterAtom>'
         '<ChapterAtom><ChapterUID>4002</ChapterUID><ChapterTimeStart>00:00:01.000000000</ChapterTimeStart>'
         '<ChapterFlagHidden>0</ChapterFlagHidden><ChapterFlagEnabled>1</ChapterFlagEnabled>'
@@ -96,10 +116,10 @@ def main():
     for multiple_video in (False, True):
         output = destination / ("multi-video.mkv" if multiple_video else "ordinary.mkv")
         command = [str(executable), "--deterministic", "MovieSift-fixture-v1", "--disable-track-statistics-tags",
-                   "--normalize-language-ietf", "off", "--output", str(output), "--title", "MovieSift synthetic / Проверка",
+                   "--normalize-language-ietf", "off", "--output", str(output), "--title", "MovieSift synthetic / РџСЂРѕРІРµСЂРєР°",
                    "--chapters", str(destination / "chapters.xml"),
                    "--attachment-name", "../untrusted attachment.txt", "--attachment-mime-type", "text/plain",
-                   "--attachment-description", "Original attachment description / Описание",
+                   "--attachment-description", "Original attachment description / РћРїРёСЃР°РЅРёРµ",
                    "--attach-file", str(destination / "attachment.txt"),
                    "--language", "0:und", str(destination / "red.ivf")]
         if multiple_video:
@@ -131,6 +151,9 @@ def main():
          "--output", str(destination / "cancellation.mkv"), str(cancellation_video),
          str(destination / "low.wav"), str(destination / "high.wav"), str(destination / "captions.srt")])
     create_dts_fixture((arguments.tool_directory, destination))
+    write_opus_silence(destination / "silence.opus")
+    run([str(executable), "--disable-track-statistics-tags", "--output", str(destination / "dts-opus.mkv"),
+         str(destination / "dts-derived-properties-overlap.mkv"), str(destination / "silence.opus")])
     manifest = {"generator": "MovieSift original synthetic fixture v1", "tool": version,
                 "files": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in sorted(destination.glob("*.mkv"))}}

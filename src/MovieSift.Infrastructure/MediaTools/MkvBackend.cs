@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Xml.Linq;
 using MovieSift.Application;
 using MovieSift.Application.Inspection;
@@ -107,6 +108,12 @@ public sealed class MkvBackend(MkvBackendOptions options) : IMediaBackend
             OwnedInputProjectionAccess.Validate(projection);
         }
 
+        if (!Path.IsPathFullyQualified(request.CandidatePath) || Path.Exists(request.CandidatePath)
+            || Path.GetFullPath(request.CandidatePath) == request.Plan.Inspection.Source.FullPath)
+        {
+            throw Failure(new(ErrorCode.OwnershipInvalid, "The remux candidate must be a new file distinct from the original."));
+        }
+
         var result = await RunAsync(new ProcessRequest(options.Tools.MkvMerge, MkvArguments.BuildRemux(request),
             MaximumDiagnosticsCharacters, null,
             line => ReportProgress(new ProgressLine(line, request.Progress)), request.CancellationToken,
@@ -117,7 +124,42 @@ public sealed class MkvBackend(MkvBackendOptions options) : IMediaBackend
             1 => ToolDisposition.WarningReview,
             _ => ToolDisposition.Failure
         };
+        if (disposition != ToolDisposition.Failure && request.Plan.RetainedTracks.Any(DtsDefaultDurationPolicy.IsDts))
+        {
+            await RestoreOpusDelayAsync(request).ConfigureAwait(false);
+        }
+
         return new ToolOutcome(result.ExitCode, CombineDiagnostics(result), disposition);
+    }
+
+    /// <summary>The generic Matroska packetizer drops CodecDelay on Opus tracks when DTS passthrough is active.</summary>
+    private async Task RestoreOpusDelayAsync(RemuxRequest request)
+    {
+        var edits = MkvArguments.OpusDelayEdits(request);
+
+        if (edits.Count == 0)
+        {
+            return;
+        }
+
+        var token = request.CancellationToken;
+        var created = await options.SourceAccess.ReadRevisionAsync(new(request.CandidatePath, token)).ConfigureAwait(false);
+        var source = request.Plan.Inspection.Source;
+
+        if (created.FileIdentity == source.FileIdentity || created.FileIdentity == request.InputProjection?.CreatedFile.FileIdentity)
+        {
+            throw Failure(new(ErrorCode.OwnershipInvalid, "Opus delay restoration requires a distinct candidate."));
+        }
+
+        FileSourceAccess.ValidateReplaceableSource(created);
+        var edit = await RunAsync(new(options.Tools.MkvPropEdit, edits, MaximumDiagnosticsCharacters, null, null, token)).ConfigureAwait(false);
+
+        if (edit.ExitCode != 0 || edit.OutputTruncated || edit.StandardErrorTruncated || edit.ProtocolLineTruncated)
+        {
+            throw Failure(new(ErrorCode.ToolFailed, $"Candidate Opus delay restoration failed: {CombineDiagnostics(edit)}"));
+        }
+
+        OwnedInputProjectionAccess.ValidateCreatedFile(created);
     }
 
     /// <summary>Verifies the approved stream mapping, exact supported metadata, and per-track frame timestamps.</summary>
@@ -157,17 +199,17 @@ public sealed class MkvBackend(MkvBackendOptions options) : IMediaBackend
             var outputMetadata = await ExtractMetadataAsync(new MetadataExtraction(
                 candidate, outputScratch, request.CancellationToken)).ConfigureAwait(false);
 
-            if (sourceMetadata.Chapters is not null && outputMetadata.Chapters is not null
-                && !MkvMetadataXml.Equivalent(new MkvMetadataXml.XmlComparison(sourceMetadata.Chapters, outputMetadata.Chapters)))
-            {
-                return new VerificationOutcome(false, "Chapter semantic content changed.");
-            }
-
             var uidMapping = request.Plan.RetainedTracks.Select((track, index) =>
                 KeyValuePair.Create(track.Uid!.Value, candidate.Tracks[index].Uid!.Value)).ToDictionary();
             var expectedTags = sourceMetadata.Tags is null ? new XDocument(new XElement("Tags"))
                 : MkvMetadataXml.ExpectedTags(new MkvMetadataXml.TagExpectation(sourceMetadata.Tags, uidMapping));
             var actualTags = outputMetadata.Tags ?? new XDocument(new XElement("Tags"));
+
+            if (sourceMetadata.Chapters is not null && outputMetadata.Chapters is not null
+                && !MkvMetadataXml.MatchChapters(new(sourceMetadata.Chapters, outputMetadata.Chapters), expectedTags))
+            {
+                return new VerificationOutcome(false, "Chapter semantic content changed.");
+            }
 
             if (!MkvMetadataXml.Equivalent(new MkvMetadataXml.XmlComparison(expectedTags, actualTags)))
             {
@@ -179,28 +221,64 @@ public sealed class MkvBackend(MkvBackendOptions options) : IMediaBackend
             await ExtractTimestampsAsync(new TimestampExtraction(candidate.Source.FullPath,
                 candidate.Tracks, outputScratch, request.CancellationToken)).ConfigureAwait(false);
 
+            var audioTargets = new List<LacedAudioTrack>();
+            var sourcePaths = new string[candidate.Tracks.Length];
+
+            for (var index = 0; index < candidate.Tracks.Length; index++)
+            {
+                var sourceTrack = request.Plan.RetainedTracks[index];
+                var path = TimestampPath(new TrackPath(sourceScratch, sourceTrack.Id));
+                sourcePaths[index] = path;
+
+                var comparison = new TrackSemanticComparison(sourceTrack, candidate.Tracks[index]);
+                var dts = DtsDefaultDurationPolicy.PermitsAddition(comparison);
+
+                if (dts || Ac3DefaultDurationPolicy.PermitsAddition(comparison))
+                {
+                    DtsCoreFrameHeader? header = null;
+
+                    if (!ulong.TryParse(sourceTrack.Properties.GetValueOrDefault("number"), NumberStyles.None,
+                            CultureInfo.InvariantCulture, out var number) || (dts && !DtsDefaultDurationPolicy.TryReadHeader(sourceTrack, out header)))
+                    {
+                        return new(false, $"Missing audio evidence for retained track {sourceTrack.Id}.");
+                    }
+
+                    var referencePath = Path.Combine(sourceScratch, $"audio-{sourceTrack.Id.ToString(CultureInfo.InvariantCulture)}.reference.txt");
+                    var timestamps = new MkvTimestampPaths(path, referencePath);
+                    audioTargets.Add(dts ? new(sourceTrack.Id, number, header!, timestamps)
+                        : LacedAudioTrack.Ac3(sourceTrack.Id, number, timestamps));
+                    sourcePaths[index] = referencePath;
+                }
+            }
+
+            if (audioTargets.Count != 0)
+            {
+                var error = await MkvLacedTimestampEvidence.ValidateAsync(sourceInspection.Source.FullPath,
+                    audioTargets, request.CancellationToken).ConfigureAwait(false);
+
+                if (error is not null)
+                {
+                    return new VerificationOutcome(false, error);
+                }
+            }
+
             for (var trackIndex = 0; trackIndex < candidate.Tracks.Length; trackIndex++)
             {
                 var sourceTrack = request.Plan.RetainedTracks[trackIndex];
                 var outputTrack = candidate.Tracks[trackIndex];
-                var sourceTimestamps = TimestampPath(new TrackPath(sourceScratch, sourceTrack.Id));
-                var provenDuration = DtsDefaultDurationPolicy.PermitsAddition(new(sourceTrack, outputTrack));
-
-                if (provenDuration && DtsDefaultDurationPolicy.TryReadHeader(sourceTrack, out var header))
+                if (IsUtf8Subtitle(sourceTrack))
                 {
-                    var referencePath = Path.Combine(sourceScratch, $"dts-{sourceTrack.Id.ToString(CultureInfo.InvariantCulture)}.reference.txt");
-                    var number = ulong.Parse(sourceTrack.Properties["number"], CultureInfo.InvariantCulture);
-                    var reconstructed = await DtsLacedTimestampEvidence.WriteReferenceAsync(new(sourceInspection.Source.FullPath,
-                        number, header, sourceTimestamps, referencePath, request.CancellationToken)).ConfigureAwait(false);
+                    var before = await SubtitleHashAsync(new(sourceScratch, sourceTrack.Id), request.CancellationToken).ConfigureAwait(false);
+                    var after = await SubtitleHashAsync(new(outputScratch, outputTrack.Id), request.CancellationToken).ConfigureAwait(false);
 
-                    if (reconstructed)
+                    if (!before.SequenceEqual(after))
                     {
-                        sourceTimestamps = referencePath;
+                        return new VerificationOutcome(false, $"Retained track {sourceTrack.Id} extracted subtitle text or cue timing changed.");
                     }
                 }
 
                 var timestampsMatch = await MkvTimestampComparison.EquivalentAsync(new TrackTimestampComparison(
-                    sourceTimestamps,
+                    sourcePaths[trackIndex],
                     TimestampPath(new TrackPath(outputScratch, outputTrack.Id)), sourceTrack, outputTrack,
                     request.CancellationToken)).ConfigureAwait(false);
 
@@ -211,7 +289,7 @@ public sealed class MkvBackend(MkvBackendOptions options) : IMediaBackend
             }
 
             return new VerificationOutcome(true,
-                "Structural verification passed: approved track order/mapping, codec properties, effective flags, title, semantic chapters/tags, attachment metadata, and frame timestamp count/values (1 ms tolerance). Encoded payloads and attachment bytes are fixture-tested, not hashed per job.");
+                "Structural verification passed: approved track order/mapping, codec properties, effective flags, title, semantic chapters/tags, attachment metadata, extracted UTF-8 subtitles, and frame timestamp count/values (1 ms tolerance). Other encoded payloads and attachment bytes are fixture-tested, not hashed per job.");
         }
         catch (OperationFailureException exception) when (exception.Failure.Code == ErrorCode.ProcessTerminationFailed)
         {
@@ -338,12 +416,38 @@ public sealed class MkvBackend(MkvBackendOptions options) : IMediaBackend
         return new ExtractedMetadata(chapters, tags);
     }
 
-    /// <summary>Extracts frame timestamps using local backend IDs and application-owned filenames.</summary>
+    private static bool IsUtf8Subtitle(MediaTrack track)
+    {
+        return track.Kind == TrackKind.Subtitles && track.Properties.GetValueOrDefault("codec_id") == "S_TEXT/UTF8";
+    }
+
+    private static string SubtitlePath(TrackPath track)
+    {
+        return Path.ChangeExtension(TimestampPath(track), ".srt");
+    }
+
+    private static async Task<byte[]> SubtitleHashAsync(TrackPath track, CancellationToken cancellationToken)
+    {
+        await using var stream = File.OpenRead(SubtitlePath(track));
+        return await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Extracts frame timestamps and retained SubRip cues in one traversal of the file.</summary>
     private async Task ExtractTimestampsAsync(TimestampExtraction request)
     {
         var arguments = new List<string> { request.SourcePath, "timestamps_v2" };
         arguments.AddRange(request.Tracks.Select(track =>
             $"{track.Id.ToString(CultureInfo.InvariantCulture)}:{TimestampPath(new TrackPath(request.Directory, track.Id))}"));
+
+        var subtitles = request.Tracks.Where(IsUtf8Subtitle).ToArray();
+
+        if (subtitles.Length != 0)
+        {
+            arguments.Add("tracks");
+            arguments.AddRange(subtitles.Select(track =>
+                $"{track.Id.ToString(CultureInfo.InvariantCulture)}:{SubtitlePath(new(request.Directory, track.Id))}"));
+        }
+
         var result = await RunAsync(new ProcessRequest(options.Tools.MkvExtract, arguments,
             MaximumDiagnosticsCharacters, null, null, request.CancellationToken)).ConfigureAwait(false);
 
@@ -387,14 +491,9 @@ public sealed class MkvBackend(MkvBackendOptions options) : IMediaBackend
             var expectedProperties = expected.Properties.Where(property => !PermittedChangedTrackProperties.Contains(property.Key)).ToDictionary();
             var actualProperties = actual.Properties.Where(property => !PermittedChangedTrackProperties.Contains(property.Key)).ToDictionary();
 
-            if (AacDefaultDurationPolicy.PermitsAddition(new TrackSemanticComparison(expected, actual)))
+            if (MkvTimestampComparison.PermitsDurationAddition(new(expected, actual)))
             {
-                actualProperties.Remove(AacDefaultDurationPolicy.PropertyName);
-            }
-
-            if (DtsDefaultDurationPolicy.PermitsAddition(new TrackSemanticComparison(expected, actual)))
-            {
-                actualProperties.Remove(DtsDefaultDurationPolicy.PropertyName);
+                actualProperties.Remove("default_duration");
             }
 
             var propertiesMatch = expectedProperties.Count == actualProperties.Count

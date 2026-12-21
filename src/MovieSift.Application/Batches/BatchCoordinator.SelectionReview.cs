@@ -29,7 +29,9 @@ public sealed partial class BatchCoordinator
                 return session.CompleteSelectionReview(preparation, new(null, preparation.Failures));
             }
 
-            var validation = await BatchReviewValidator.ValidateAsync(new(preparation.Snapshot, sourceAccess, request.CancellationToken));
+            // File identity and destination checks may perform synchronous I/O for the entire queue.
+            var validationRequest = new BatchValidationRequest(preparation.Snapshot, sourceAccess, request.CancellationToken);
+            var validation = await Task.Run(() => BatchReviewValidator.ValidateAsync(validationRequest), request.CancellationToken);
             return session.CompleteSelectionReview(preparation, validation);
         }
         catch (OperationCanceledException)

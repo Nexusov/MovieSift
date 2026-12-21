@@ -24,6 +24,24 @@ public sealed class UpdatePermissionTests
     public static bool IsWindows => OperatingSystem.IsWindows();
     public static bool IsPrivilegedLinux => OperatingSystem.IsLinux() && GetEffectiveUserId() == 0;
 
+    [SupportedOSPlatform("windows")]
+    [Fact(SkipUnless = nameof(IsWindows), Skip = "Windows access-control preservation requires Windows.")]
+    public void OnlyReorderedExplicitGrantsAreInterchangeable()
+    {
+        static RawAcl Rules(string rules) => new RawSecurityDescriptor("D:P" + rules).DiscretionaryAcl!;
+
+        const string Admin = "(A;OICI;FA;;;BA)";
+        const string System = "(A;OICI;FA;;;SY)";
+        const string Deny = "(D;OICI;FW;;;BU)";
+        var original = Rules(Admin + System);
+        Assert.True(UpdateFilePermissions.SameAccessRules(original, Rules(System + Admin)));
+        Assert.False(UpdateFilePermissions.SameAccessRules(original, Rules(System + System)));
+        Assert.False(UpdateFilePermissions.SameAccessRules(original, Rules("(A;OICI;FR;;;SY)" + Admin)));
+        Assert.False(UpdateFilePermissions.SameAccessRules(original, Rules("(A;CI;FA;;;SY)" + Admin)));
+        Assert.False(UpdateFilePermissions.SameAccessRules(Rules(Deny + Admin), Rules(Admin + Deny)));
+        Assert.False(UpdateFilePermissions.SameAccessRules(null, new RawAcl(2, 0)));
+    }
+
     /// <summary>Both a private application root and a private nested directory must still protect ordinary readable files.</summary>
     [SupportedOSPlatform("linux")]
     [Theory(SkipUnless = nameof(IsLinux), Skip = "Unix directory permissions require Linux.")]

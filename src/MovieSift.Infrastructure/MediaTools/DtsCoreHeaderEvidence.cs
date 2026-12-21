@@ -8,7 +8,6 @@ namespace MovieSift.Infrastructure.MediaTools;
 internal static class DtsCoreHeaderEvidence
 {
     private const int PrefixBytes = 16;
-    private const int MaximumBlockHeaderBytes = 4096;
     private const int MaximumElements = 4096;
     private const int MaximumReadBytes = 256 * 1024;
     private const long MaximumProbeOffset = 64 * 1024 * 1024;
@@ -85,7 +84,7 @@ internal static class DtsCoreHeaderEvidence
                 var header = await ReadAsync(position, PrefixBytes);
                 var cursor = 0;
 
-                if (!Vint(header, ref cursor, true, out var id, out _) || !Vint(header, ref cursor, false, out var size, out var unknown))
+                if (!MkvBlockLayout.Vint(header, ref cursor, true, out var id, out _) || !MkvBlockLayout.Vint(header, ref cursor, false, out var size, out var unknown))
                 {
                     return;
                 }
@@ -168,147 +167,27 @@ internal static class DtsCoreHeaderEvidence
             var initial = await ReadAsync(offset, (int)Math.Min(PrefixBytes, length));
             var cursor = 0;
 
-            if (!Vint(initial, ref cursor, false, out var track, out _) || track == 0 || !request.TrackNumbers.Contains(track) || !seenTracks.Add(track))
+            if (!MkvBlockLayout.Vint(initial, ref cursor, false, out var track, out _) || track == 0 || !request.TrackNumbers.Contains(track) || !seenTracks.Add(track))
             {
                 return;
             }
 
             // Pinned mkvmerge derives these defaults from its first frame. Later recognizable blocks cannot prove that frame's parameters.
-            var prefix = await ReadAsync(offset, (int)Math.Min(MaximumBlockHeaderBytes, length));
-            var firstFrame = FirstFrame(prefix, length, cursor);
+            var prefix = await ReadAsync(offset, (int)Math.Min(MkvBlockLayout.MaximumHeaderBytes, length));
+            Span<long> lengths = stackalloc long[MkvBlockLayout.MaximumFrames];
 
-            if (firstFrame is not { } frame || prefix.Length - frame.Offset < PrefixBytes)
+            if (!MkvBlockLayout.TryRead(prefix, length, ref cursor, lengths, out _) || prefix.Length - cursor < PrefixBytes)
             {
                 return;
             }
 
-            var evidence = Parse(prefix.AsSpan(frame.Offset));
+            var evidence = Parse(prefix.AsSpan(cursor));
 
-            if (evidence is not null && evidence.FrameBytes <= frame.Length)
+            if (evidence is not null && evidence.FrameBytes <= lengths[0])
             {
                 result.Add(track, evidence);
             }
         }
-    }
-
-    /// <summary>Locates the first frame after none/fixed/Xiph/EBML lacing while validating every declared frame length.</summary>
-    private static FrameRange? FirstFrame(ReadOnlySpan<byte> prefix, long payloadLength, int cursor)
-    {
-        if (prefix.Length - cursor < 3)
-        {
-            return null;
-        }
-
-        var lacing = prefix[cursor + 2] & 6;
-        cursor += 3;
-
-        if (lacing == 0)
-        {
-            return new(cursor, payloadLength - cursor);
-        }
-
-        if (cursor >= prefix.Length)
-        {
-            return null;
-        }
-
-        var count = prefix[cursor++] + 1;
-
-        if (count == 1)
-        {
-            return new(cursor, payloadLength - cursor);
-        }
-
-        if (lacing == 4)
-        {
-            var available = payloadLength - cursor;
-            return available > 0 && available % count == 0 ? new(cursor, available / count) : null;
-        }
-
-        long first = 0;
-        long previous = 0;
-        long sum = 0;
-
-        for (var index = 0; index < count - 1; index++)
-        {
-            long size = 0;
-
-            if (lacing == 2)
-            {
-                byte part;
-                do
-                {
-                    if (cursor >= prefix.Length)
-                    {
-                        return null;
-                    }
-
-                    part = prefix[cursor++];
-                    size += part;
-                } while (part == byte.MaxValue);
-            }
-
-            if (lacing == 6)
-            {
-                var before = cursor;
-
-                if (!Vint(prefix, ref cursor, false, out var encoded, out var unknown) || unknown || encoded > long.MaxValue)
-                {
-                    return null;
-                }
-
-                var width = cursor - before;
-                size = index == 0 ? (long)encoded : previous + (long)encoded - ((1L << (7 * width - 1)) - 1);
-            }
-
-            if (size <= 0 || size > payloadLength - sum)
-            {
-                return null;
-            }
-
-            first = index == 0 ? size : first;
-            previous = size;
-            sum += size;
-        }
-
-        return first > 0 && sum < payloadLength - cursor ? new(cursor, first) : null;
-    }
-
-    /// <summary>Decodes bounded EBML identifiers/sizes without accepting malformed or truncated integers.</summary>
-    private static bool Vint(ReadOnlySpan<byte> bytes, ref int cursor, bool identifier, out ulong value, out bool unknown)
-    {
-        value = 0;
-        unknown = false;
-
-        if (cursor >= bytes.Length || bytes[cursor] == 0)
-        {
-            return false;
-        }
-
-        var mask = 0x80;
-        var width = 1;
-
-        while ((bytes[cursor] & mask) == 0)
-        {
-            mask >>= 1;
-            width++;
-        }
-
-        if (width > (identifier ? 4 : 8) || bytes.Length - cursor < width)
-        {
-            return false;
-        }
-
-        value = identifier ? bytes[cursor] : (ulong)(bytes[cursor] & (mask - 1));
-        cursor++;
-
-        for (var index = 1; index < width; index++)
-        {
-            value = (value << 8) | bytes[cursor++];
-        }
-
-        unknown = !identifier && value == (1UL << (7 * width)) - 1;
-        return true;
     }
 
     /// <summary>Reads a fixed-width core header field in network bit order.</summary>
@@ -324,8 +203,6 @@ internal static class DtsCoreHeaderEvidence
 
         return value;
     }
-
-    private sealed record FrameRange(int Offset, long Length);
 }
 
 internal sealed record DtsCoreFrameHeader(int SamplingFrequency, int SamplesPerFrame, int BitsPerSample, int Channels, int FrameBytes);
