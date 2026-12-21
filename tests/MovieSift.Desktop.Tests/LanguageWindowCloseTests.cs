@@ -176,6 +176,8 @@ public sealed class LanguageWindowCloseTests
     {
         var store = new DrainingTranslations();
         var fixture = new BatchViewModelFixture(translationPacks: store);
+        await fixture.PrepareAsync();
+        Assert.True(fixture.Batch.CanRun);
         var window = new MainWindow { DataContext = fixture.Main };
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         window.Closed += (_, _) => closed.TrySetResult();
@@ -191,6 +193,11 @@ public sealed class LanguageWindowCloseTests
             Assert.True(window.IsVisible);
             Assert.False(closed.Task.IsCompleted);
             Assert.True(fixture.Main.Languages.IsBusy);
+            Assert.False(fixture.Batch.RunCommand.CanExecute(null));
+            Assert.False(fixture.Batch.AddFilesCommand.CanExecute(null));
+            Assert.False(fixture.Main.CanEditPreferences);
+            await fixture.Batch.RunCommand.ExecuteAsync(null);
+            Assert.Empty(fixture.Backend.RemuxRequests);
             window.Close();
             Assert.Equal(1, store.DownloadCount);
             store.FinishCancellation.TrySetResult();

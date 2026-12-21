@@ -4,10 +4,35 @@ using Xunit;
 
 namespace MovieSift.Infrastructure.Tests;
 
-/// <summary>Checks reconstruction only for codec-proven fixed DTS laces, preserving every original block anchor and frame count.</summary>
-public sealed class DtsLacedTimestampEvidenceTests
+/// <summary>Checks reconstruction only for codec-proven audio laces, preserving every original block anchor and frame count.</summary>
+public sealed class MkvLacedTimestampEvidenceTests
 {
     private static readonly DtsCoreFrameHeader Header = new(48000, 512, 24, 6, 96);
+
+    [Theory]
+    [InlineData(30, 64, true)]
+    [InlineData(94, 64, false)]
+    [InlineData(30, 88, false)]
+    [InlineData(28, 64, false)]
+    public async Task Ac3RequiresEverySyncframeToProveTheClock(byte rate, byte bitstream, bool valid)
+    {
+        using var workspace = new TestWorkspace();
+        var frame = new byte[1792];
+        new byte[] { 0x0b, 0x77, 0, 0, 30, 64 }.CopyTo(frame, 0);
+        var second = frame.ToArray();
+        second[4] = rate;
+        second[5] = bitstream;
+        var request = await PrepareAsync(workspace, Segment(Cluster(0, Simple(0, 4, frame, second))), "0\n0\n0\n");
+        var track = LacedAudioTrack.Ac3(6, request.TrackNumber, new(request.ExtractedTimestampPath, request.ReferencePath));
+        var error = await MkvLacedTimestampEvidence.ValidateAsync(request.SourcePath, [track], request.CancellationToken);
+        Assert.Equal(valid, error is null);
+
+        if (valid)
+        {
+            Assert.Equal(["# timestamp format v2", "0", "32", "32"],
+                await File.ReadAllLinesAsync(request.ReferencePath, request.CancellationToken));
+        }
+    }
 
     /// <summary>Combines signed offsets, cluster timecodes, a nondefault scale, laced and unlaced target blocks.</summary>
     [Fact]
@@ -19,9 +44,69 @@ public sealed class DtsLacedTimestampEvidenceTests
         var bytes = Segment(first.Concat(second).ToArray(), 2_000_000);
         var request = await PrepareAsync(workspace, bytes, "196\n196\n410\n410\n");
 
-        Assert.True(await DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        Assert.True(await WriteReferenceAsync(request));
         Assert.Equal(["# timestamp format v2", "196", "206.666667", "410", "410"],
             await File.ReadAllLinesAsync(request.ReferencePath, TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>Equal sample clocks do not require equal encoded lengths, even within a lace.</summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(6)]
+    public async Task ValidatesVariableFramesAndReconstructsTheirClock(int lacing)
+    {
+        using var workspace = new TestWorkspace();
+        byte[] sizes = lacing == 2 ? [96, 98, 97] : [0xe0, 0xc1, 0xbe];
+        var first = Simple(0, 4, Frame(), Frame());
+        var variable = Simple(939, (byte)lacing, sizes.Concat(Frame()).ToArray(), Frame(98), Frame(97), Frame());
+        var last = Simple(1000, 4, Frame(97), Frame(97));
+        var blocks = first.Concat(variable).Concat(last).ToArray();
+        var request = await PrepareAsync(workspace, Segment(Cluster(0, blocks)), "0\n0\n939\n939\n939\n939\n1000\n1000\n1000\n");
+        Assert.True(await ValidateProfileAsync(request));
+        Assert.True(await WriteReferenceAsync(request));
+        Assert.Equal(["# timestamp format v2", "0", "10.666667", "939", "949.666667", "960.333333", "971", "1000", "1010.666667", "1010.666667"],
+            await File.ReadAllLinesAsync(request.ReferencePath, TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>Two interleaved DTS tracks have independent clocks, regardless of validation order.</summary>
+    [Fact]
+    public async Task ValidatesBothTrackNumbersWithoutSharingAnchors()
+    {
+        using var workspace = new TestWorkspace();
+        var other = BlockBody(10, 4, Frame(), Frame());
+        other[0] = 0x84;
+        var blocks = Simple(0, 0, Frame()).Concat(Element([0xa3], other)).Concat(Simple(11, 0, Frame(97))).ToArray();
+        var request = await PrepareAsync(workspace, Segment(Cluster(0, blocks)), "0\n11\n11\n");
+        var second = new MkvTimestampPaths(Path.Combine(workspace.Path, "other.txt"), Path.Combine(workspace.Path, "other-reference.txt"));
+        await File.WriteAllTextAsync(second.Extracted, "# timestamp format v2\n10\n10\n10\n", request.CancellationToken);
+
+        var error = await MkvLacedTimestampEvidence.ValidateAsync(request.SourcePath,
+            [new(3, 4, Header, second), new(6, 7, Header, new(request.ExtractedTimestampPath, request.ReferencePath))], request.CancellationToken);
+
+        Assert.Null(error);
+        Assert.Equal(["# timestamp format v2", "0", "11", "11"], await File.ReadAllLinesAsync(request.ReferencePath, request.CancellationToken));
+        Assert.Equal(["# timestamp format v2", "10", "20.666667", "20.666667"], await File.ReadAllLinesAsync(second.Reference, request.CancellationToken));
+    }
+
+    /// <summary>Malformed lace sizes, truncation and a core disagreeing with its declared boundary fail with file-local context.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task RejectsInvalidVariableLaceWithTrackAndTimestamp(int scenario)
+    {
+        using var workspace = new TestWorkspace();
+        byte[] body = scenario switch
+        {
+            0 => [0x87, 0, 0, 6, 2, 0x81, 0x80, 0, 0, 0], // Negative second size.
+            1 => [0x87, 0, 0, 2, 1, 0xff], // Xiph continuation without a terminator.
+            _ => [0x87, 0, 0, 6, 1, 0xe1, .. Frame(), .. Frame(97)] // First frame declares 96, lace says 97.
+        };
+        var request = await PrepareAsync(workspace, Segment(Cluster(939, Element([0xa3], body))), "939\n939\n939\n");
+        var error = await MkvLacedTimestampEvidence.ValidateAsync(request.SourcePath, [new(6, 7, Header)], request.CancellationToken);
+
+        Assert.Contains("track 6 (TrackNumber 7) at 939 ms", error);
+        Assert.False(File.Exists(request.ReferencePath));
     }
 
     /// <summary>Changed anchors and missing/extra extractor frames cannot be normalized away.</summary>
@@ -33,7 +118,7 @@ public sealed class DtsLacedTimestampEvidenceTests
     {
         using var workspace = new TestWorkspace();
         var request = await PrepareAsync(workspace, Segment(Cluster(0, Simple(0, 4, Frame(), Frame()))), raw);
-        Assert.False(await DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        Assert.False(await WriteReferenceAsync(request));
     }
 
     /// <summary>Every laced core frame must match the independently proven source/candidate parameters.</summary>
@@ -44,7 +129,7 @@ public sealed class DtsLacedTimestampEvidenceTests
         var altered = Frame();
         SetBits(altered, 39, 7, 31);
         var request = await PrepareAsync(workspace, Segment(Cluster(0, Simple(0, 4, Frame(), altered))), "0\n0\n0\n");
-        Assert.False(await DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        Assert.False(await WriteReferenceAsync(request));
     }
 
     /// <summary>Valid per-frame PCM precision changes do not alter a proven core frame's sample count or timing.</summary>
@@ -55,12 +140,12 @@ public sealed class DtsLacedTimestampEvidenceTests
         var altered = Frame();
         SetBits(altered, 95, 3, 0);
         var request = await PrepareAsync(workspace, Segment(Cluster(0, Simple(0, 4, Frame(), altered))), "0\n0\n0\n");
-        Assert.True(await DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        Assert.True(await WriteReferenceAsync(request));
         Assert.Equal(["# timestamp format v2", "0", "10.666667", "10.666667"],
             await File.ReadAllLinesAsync(request.ReferencePath, TestContext.Current.CancellationToken));
     }
 
-    /// <summary>Unproven group durations, other lace encodings and missing lace ambiguity retain the strict original comparison.</summary>
+    /// <summary>Unproven group durations, malformed Xiph encodings and extra timestamp lines cannot authorize a reference.</summary>
     [Theory]
     [InlineData("group")]
     [InlineData("xiph")]
@@ -75,7 +160,7 @@ public sealed class DtsLacedTimestampEvidenceTests
             _ => Simple(0, 0, Frame())
         };
         var request = await PrepareAsync(workspace, Segment(Cluster(0, block)), "0\n0\n0\n");
-        Assert.False(await DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        Assert.False(await WriteReferenceAsync(request));
     }
 
     /// <summary>Reference creation cannot overwrite an unrelated file, and cancellation never opens the source.</summary>
@@ -85,11 +170,11 @@ public sealed class DtsLacedTimestampEvidenceTests
         using var workspace = new TestWorkspace();
         var request = await PrepareAsync(workspace, Segment(Cluster(0, Simple(0, 4, Frame(), Frame()))), "0\n0\n0\n");
         await File.WriteAllTextAsync(request.ReferencePath, "sentinel", TestContext.Current.CancellationToken);
-        await Assert.ThrowsAsync<IOException>(() => DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        await Assert.ThrowsAsync<IOException>(() => WriteReferenceAsync(request));
         Assert.Equal("sentinel", await File.ReadAllTextAsync(request.ReferencePath, TestContext.Current.CancellationToken));
         using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         cancelled.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => DtsLacedTimestampEvidence.WriteReferenceAsync(
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WriteReferenceAsync(
             request with { SourcePath = Path.Combine(workspace.Path, "absent.mkv"), CancellationToken = cancelled.Token }));
     }
 
@@ -100,7 +185,7 @@ public sealed class DtsLacedTimestampEvidenceTests
         using var workspace = new TestWorkspace();
         var blocks = Simple(0, 4, Frame(), Frame()).Concat(Simple(5, 4, Frame(), Frame())).ToArray();
         var request = await PrepareAsync(workspace, Segment(Cluster(0, blocks)), "0\n0\n5\n5\n5\n");
-        Assert.True(await DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        Assert.True(await WriteReferenceAsync(request));
         Assert.Equal(["# timestamp format v2", "0", "5", "10.666667", "15.666667", "15.666667"],
             await File.ReadAllLinesAsync(request.ReferencePath, TestContext.Current.CancellationToken));
     }
@@ -112,7 +197,7 @@ public sealed class DtsLacedTimestampEvidenceTests
         using var workspace = new TestWorkspace();
         var source = Segment(Cluster(0, Simple(0, 0, Frame())));
         var request = await PrepareAsync(workspace, source, "0\n0\n");
-        Assert.True(await DtsLacedTimestampEvidence.ValidateProfileAsync(new(request.SourcePath, 7, Header, request.CancellationToken)));
+        Assert.True(await ValidateProfileAsync(request));
         Assert.Equal(source, await File.ReadAllBytesAsync(request.SourcePath, request.CancellationToken));
         Assert.False(File.Exists(request.ReferencePath));
     }
@@ -125,9 +210,20 @@ public sealed class DtsLacedTimestampEvidenceTests
         var lace = Simple(0, 4, Enumerable.Range(0, 8).Select(_ => Frame()).ToArray());
         var blocks = Enumerable.Range(0, 600).SelectMany(_ => lace).ToArray();
         var request = await PrepareAsync(workspace, Segment(Cluster(0, blocks)), string.Concat(Enumerable.Repeat("0\n", 4801)));
-        Assert.False(await DtsLacedTimestampEvidence.ValidateProfileAsync(new(request.SourcePath, 7, Header, request.CancellationToken)));
-        Assert.False(await DtsLacedTimestampEvidence.WriteReferenceAsync(request));
+        Assert.False(await ValidateProfileAsync(request));
+        Assert.False(await WriteReferenceAsync(request));
     }
+
+    private sealed record DtsLacedTimestampRequest(string SourcePath, ulong TrackNumber, DtsCoreFrameHeader ExpectedHeader,
+        string ExtractedTimestampPath, string ReferencePath, CancellationToken CancellationToken);
+
+    private static async Task<bool> WriteReferenceAsync(DtsLacedTimestampRequest request) =>
+        await MkvLacedTimestampEvidence.ValidateAsync(request.SourcePath,
+            [new(6, request.TrackNumber, request.ExpectedHeader, new(request.ExtractedTimestampPath, request.ReferencePath))], request.CancellationToken) is null;
+
+    private static async Task<bool> ValidateProfileAsync(DtsLacedTimestampRequest request) =>
+        await MkvLacedTimestampEvidence.ValidateAsync(request.SourcePath,
+            [new(6, request.TrackNumber, request.ExpectedHeader)], request.CancellationToken) is null;
 
     /// <summary>Writes only task-owned controlled metadata/prefix bytes and the extractor's separate terminal line.</summary>
     private static async Task<DtsLacedTimestampRequest> PrepareAsync(TestWorkspace workspace, byte[] source, string raw)
@@ -163,14 +259,14 @@ public sealed class DtsLacedTimestampEvidenceTests
     }
 
     /// <summary>Builds a minimal synthetic core prefix without claiming it is an encoded media fixture.</summary>
-    private static byte[] Frame()
+    private static byte[] Frame(int length = 96)
     {
-        var bytes = new byte[Header.FrameBytes];
+        var bytes = new byte[length];
         new byte[] { 0x7f, 0xfe, 0x80, 1 }.CopyTo(bytes, 0);
         SetBits(bytes, 32, 1, 1);
         SetBits(bytes, 33, 5, 31);
         SetBits(bytes, 39, 7, 15);
-        SetBits(bytes, 46, 14, Header.FrameBytes - 1);
+        SetBits(bytes, 46, 14, length - 1);
         SetBits(bytes, 60, 6, 9);
         SetBits(bytes, 66, 4, 13);
         SetBits(bytes, 85, 2, 1);

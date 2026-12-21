@@ -20,6 +20,9 @@ public sealed class MkvTimestampComparisonTests
     [InlineData("0|21|42|42", "0|21.333333|42.666666|63.999999|85.333332", false)]
     [InlineData("0|21|42|42", "0|21.333333|44|65.333333", false)]
     [InlineData("0|21|42|42", "0|NaN|42.666666|63.999999", false)]
+    [InlineData("0|31.333333|64", "0|32.333333|64", true)]
+    [InlineData("0|31.333333|64", "0|32.333334|64", false)]
+    [InlineData("0|9999999999999999999999999999|64", "0|9999999999999999999999999999|64", false)]
     public async Task ChecksUnknownEndWithoutLosingFrameEvidence(string sourceValues, string candidateValues, bool equivalent)
     {
         var sourceTrack = SourceTrack();

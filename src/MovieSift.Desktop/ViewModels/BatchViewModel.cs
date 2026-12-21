@@ -100,7 +100,7 @@ public sealed partial class BatchViewModel : ObservableObject
     public BatchSnapshot Snapshot { get; private set; }
     public string OutputFolder => outputFolder;
     private IEnumerable<BatchItemViewModel> PendingOutputItems => Items.Where(item =>
-        item.Snapshot.State is not (BatchItemState.Completed or BatchItemState.NoChange));
+        item.Included && item.Snapshot.State is not (BatchItemState.Completed or BatchItemState.NoChange));
     private OutputMode EffectiveOutputMode => PendingOutputItems.FirstOrDefault()?.Snapshot.OutputMode ?? outputMode;
     public bool HasMixedOutputModes => PendingOutputItems.Select(item => item.Snapshot.OutputMode).Distinct().Skip(1).Any();
     public bool IsCopyMode => !HasMixedOutputModes && EffectiveOutputMode == OutputMode.Copy;
@@ -473,7 +473,7 @@ public sealed partial class BatchViewModel : ObservableObject
     /// <summary>Captures displayed consent and creates every independent plan in one explicit Review.</summary>
     private async Task ReviewAsync()
     {
-        if (!CanEdit)
+        if (!CanEdit || HasMixedOutputModes)
         {
             return;
         }

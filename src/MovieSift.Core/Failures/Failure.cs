@@ -47,7 +47,8 @@ public enum ErrorReason
     RecursiveOutputRequired,
     RecursiveRootConflict,
     BatchDepthLimit,
-    ReplacementPermissions
+    ReplacementPermissions,
+    DtsTiming
 }
 
 public sealed record Failure(ErrorCode Code, string Detail = "", ErrorReason Reason = ErrorReason.None);

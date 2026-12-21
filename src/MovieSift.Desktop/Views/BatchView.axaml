@@ -38,6 +38,17 @@
             </StackPanel>
             <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgressValue}" IsIndeterminate="{Binding IsProgressIndeterminate}" />
           </StackPanel>
+          <Border IsVisible="{Binding HasFailedJob}">
+            <Grid DataContext="{Binding FailedJob}" x:DataType="viewModels:BatchItemViewModel" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+              <StackPanel Spacing="3">
+                <TextBlock x:Name="FailedFileName" Text="{Binding FileName}" FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding SourcePath}" />
+                <TextBlock x:Name="FailedFileReason" Text="{Binding FailureSummary}" TextWrapping="Wrap"
+                           Foreground="{DynamicResource MovieSiftErrorBrush}" />
+              </StackPanel>
+              <Button Grid.Column="1" x:Name="FailedFileDetails" Click="OnFileDetails" Content="{Binding Localization[WorkspaceDetails]}" />
+            </Grid>
+          </Border>
           <TextBlock Text="{Binding PauseText}" IsVisible="{Binding HasPauseNotice}" TextWrapping="Wrap" />
           <WrapPanel IsVisible="{Binding IsBusy}">
             <Button Content="{Binding Localization[BatchPauseAfterCurrent]}" Command="{Binding PauseCommand}" IsVisible="{Binding CanPause}" Margin="0,0,8,0" />

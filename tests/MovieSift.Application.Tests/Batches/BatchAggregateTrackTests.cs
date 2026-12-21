@@ -73,6 +73,35 @@ public sealed class BatchAggregateTrackTests
         Assert.All(harness.Session.Snapshot.Items, item => Assert.Equal(item.Inspection!.Tracks.Select(track => track.Id), item.CurrentRetainedTrackIds));
     }
 
+    /// <summary>Edits a full queue with many duplicates in one operation while rejecting a copied member by identity.</summary>
+    [Fact]
+    public async Task LargeDuplicateGroupRetainsOccurrenceOrderAndRejectsForgedTailAtomically()
+    {
+        const int subtitleCount = 80;
+        var harness = new BatchTestHarness(BatchSession.MaximumItems);
+
+        foreach (var (path, inspection) in harness.Inspections.ToArray())
+        {
+            var subtitles = Enumerable.Range(10000, subtitleCount)
+                .Select(id => inspection.Tracks[2] with { Id = id, Uid = (ulong)id });
+            harness.Inspections[path] = inspection with { Tracks = [.. inspection.Tracks.Take(2), .. subtitles] };
+        }
+
+        await harness.Coordinator.InspectPendingAsync(TestContext.Current.CancellationToken);
+        var before = harness.Session.Snapshot;
+        var projection = harness.Session.CreateTrackProjection();
+        var group = Assert.Single(projection.Groups, group => group.Key.Kind == TrackKind.Subtitles);
+        Assert.Equal(BatchSession.MaximumItems * subtitleCount, group.OccurrenceCount);
+        Assert.Equal(before.Items.SelectMany(item => item.Inspection!.Tracks.Skip(2).Select(track => (item.Id, track.Id))),
+            group.Members.Select(member => (member.ItemId, member.Track.Id)));
+        var forged = group.Members.SetItem(group.Members.Length - 1, group.Members[^1] with { });
+        Assert.Equal(ErrorCode.StalePlan, harness.Session.SetTrackSelection(new(projection, forged, false)).Failure?.Code);
+        Assert.Same(before, harness.Session.Snapshot);
+        Assert.True(harness.Session.SetTrackSelection(new(projection, group.Members, false)).Applied);
+        Assert.All(harness.Session.Snapshot.Items, item =>
+            Assert.Equal(item.Inspection!.Tracks.Take(2).Select(track => track.Id), item.CurrentRetainedTrackIds));
+    }
+
     /// <summary>Unknown occurrences remain separate and movie-only titles contribute to the union.</summary>
     [Fact]
     public async Task UnknownAndDistinctMovieMetadataNeverDisappearFromUnion()

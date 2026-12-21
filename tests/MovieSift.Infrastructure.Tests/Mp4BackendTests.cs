@@ -60,6 +60,53 @@ public sealed class Mp4BackendTests
         Assert.Equal("Container title", inspection.Title);
     }
 
+    /// <summary>Requires every admitted track header to match exactly one correctly typed stream before planning.</summary>
+    [Theory]
+    [InlineData("missing audio")]
+    [InlineData("duplicate header")]
+    [InlineData("swapped ids")]
+    [InlineData("wrong sample entry")]
+    public void IncompleteOrConflictingStreamMapRejectsInspection(string mismatch)
+    {
+        var root = JsonNode.Parse(Probe)!;
+        var streams = root["streams"]!.AsArray();
+
+        switch (mismatch)
+        {
+            case "missing audio":
+                streams.RemoveAt(1);
+                break;
+            case "duplicate header":
+                var duplicate = streams[1]!.DeepClone();
+                duplicate["index"] = 20;
+                streams.Add(duplicate);
+                break;
+            case "swapped ids":
+                streams[1]!["id"] = "0xb";
+                streams[2]!["id"] = "0x9";
+                break;
+            case "wrong sample entry":
+                streams[1]!["codec_tag_string"] = "tx3g";
+                break;
+        }
+
+        Assert.Equal(ErrorCode.InvalidToolOutput,
+            Assert.Throws<OperationFailureException>(() => Parse(root.ToJsonString())).Failure.Code);
+    }
+
+    /// <summary>Prevents an aggregate edit from silently including another track role with identical ordinary metadata.</summary>
+    [Theory]
+    [InlineData(1, "dub")]
+    [InlineData(2, "captions")]
+    public void DistinctStreamRolesSplitAggregateGroups(int position, string role)
+    {
+        var root = JsonNode.Parse(Probe)!;
+        root["streams"]![position]!["disposition"]![role] = 1;
+        var ordinary = Parse(Probe).Tracks[position];
+        var flagged = Parse(root.ToJsonString()).Tracks[position];
+        Assert.NotEqual(TrackGroupingPolicy.Describe(ordinary).Key, TrackGroupingPolicy.Describe(flagged).Key);
+    }
+
     /// <summary>Rejects malformed forced values instead of inventing a boolean effective flag.</summary>
     [Theory]
     [InlineData("\"true\"")]

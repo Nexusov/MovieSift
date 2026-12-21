@@ -102,6 +102,11 @@ public sealed class JobCoordinator(IMediaBackend backend, ISourceAccess sourceAc
             result = await PublishAsync(new(request.Plan, output, result, candidateRevision, request.CancellationToken));
             request.Progress?.Report(new(JobPhase.Completed));
         }
+        catch (Exception exception) when (result.Phase == JobPhase.Completed)
+        {
+            // A late progress callback cannot revoke publication or authorize another replacement.
+            result = result with { Failure = new(ErrorCode.IoFailure, exception.ToString()) };
+        }
         catch (OperationCanceledException)
         {
             result = result with { Phase = JobPhase.Cancelled, Failure = new(ErrorCode.Cancelled), CancellationRequested = true };
@@ -123,15 +128,7 @@ public sealed class JobCoordinator(IMediaBackend backend, ISourceAccess sourceAc
         }
         finally
         {
-            var shouldCleanup = output is not null && pendingWarning?.Output != output &&
-                CanCleanupAfterFailure(request.Plan.OutputMode, result.Failure);
-
-            if (shouldCleanup)
-            {
-                result = result with { CleanupIssues = result.CleanupIssues.AddRange(await CleanupSafelyAsync(output!)) };
-            }
-
-            gate.Release();
+            result = await FinishJobAsync(request.Plan, output, result);
         }
 
         return result with { CancellationRequested = result.CancellationRequested || request.CancellationToken.IsCancellationRequested };
@@ -191,12 +188,7 @@ public sealed class JobCoordinator(IMediaBackend backend, ISourceAccess sourceAc
         }
         finally
         {
-            if (pendingWarning is null && CanCleanupAfterFailure(pending.Plan.OutputMode, result.Failure))
-            {
-                result = result with { CleanupIssues = result.CleanupIssues.AddRange(await CleanupSafelyAsync(pending.Output)) };
-            }
-
-            gate.Release();
+            result = await FinishJobAsync(pending.Plan, pending.Output, result);
         }
 
         return result with { CancellationRequested = result.CancellationRequested || request.CancellationToken.IsCancellationRequested };
@@ -273,16 +265,40 @@ public sealed class JobCoordinator(IMediaBackend backend, ISourceAccess sourceAc
         }
     }
 
+    /// <summary>Retains the publication or primary failure even if cleanup reports a secondary issue.</summary>
+    private async Task<JobResult> FinishJobAsync(RemuxPlan plan, OwnedOutput? output, JobResult result)
+    {
+        try
+        {
+            if (output is null || pendingWarning?.Output == output || !CanCleanupAfterFailure(plan.OutputMode, result.Failure))
+            {
+                return result;
+            }
+
+            var issues = await CleanupSafelyAsync(output);
+            return issues.IsEmpty ? result : result with { CleanupIssues = result.CleanupIssues.AddRange(issues) };
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     /// <summary>Keeps cleanup failures separate from the primary job outcome.</summary>
     private async Task<ImmutableArray<CleanupIssue>> CleanupSafelyAsync(OwnedOutput output)
     {
         try
         {
-            return await outputStore.CleanupAsync(new(output));
+            var issues = await outputStore.CleanupAsync(new(output));
+            return issues.IsDefault ? [new(output.DirectoryPath, "The output store returned no cleanup result.")] : issues;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OperationFailureException)
         {
             return [new(output.DirectoryPath, exception.Message)];
+        }
+        catch (Exception exception)
+        {
+            return [new(output.DirectoryPath, exception.ToString())];
         }
     }
 

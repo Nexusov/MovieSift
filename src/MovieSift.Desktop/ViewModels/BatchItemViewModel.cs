@@ -61,6 +61,7 @@ public sealed class BatchItemViewModel : ObservableObject
     public bool HasError => EffectiveFailure is { Code: not ErrorCode.Cancelled };
     public string ErrorText => EffectiveFailure is { } failure ? Localization[$"Error{failure.Code}"] : string.Empty;
     public string ErrorReasonText => EffectiveFailure is { Reason: not ErrorReason.None } failure ? Localization[$"ErrorReason{failure.Reason}"] : string.Empty;
+    public string FailureSummary => EffectiveFailure is { Reason: not ErrorReason.None } ? ErrorReasonText : ErrorText;
     public string Diagnostics => string.Join(Environment.NewLine, new[]
     {
         EffectiveFailure?.Detail, item.Result?.Tool?.Diagnostics,

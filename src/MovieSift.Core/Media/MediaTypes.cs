@@ -3,7 +3,7 @@ using System.Collections.Immutable;
 namespace MovieSift.Core.Media;
 
 public enum TrackKind { Video, Audio, Subtitles }
-public enum TrackDisposition { HearingImpaired, VisualImpaired, TextDescriptions, Original, Commentary }
+public enum TrackDisposition { HearingImpaired, VisualImpaired, TextDescriptions, Original, Commentary, Dub, Captions }
 public enum MediaContainer { Matroska, Mp4 }
 
 public sealed record SourceRevision(string FullPath, string FileIdentity, long Length, long LastWriteUtcTicks);

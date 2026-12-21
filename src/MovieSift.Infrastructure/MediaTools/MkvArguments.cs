@@ -26,11 +26,13 @@ internal static class MkvArguments
         {
             "--gui-mode", "--output-charset", "UTF-8",
             "--normalize-language-ietf", "off", "--disable-track-statistics-tags",
+            "--engage", "keep_track_statistics_tags",
+            "--engage", "keep_whitespaces_in_text_subtitles",
             "--output", request.CandidatePath,
             "--track-order", string.Join(',', retainedTracks.Select(track => $"0:{track.Id.ToString(CultureInfo.InvariantCulture)}")),
         };
 
-        if (retainedTracks.Any(track => track.Kind == TrackKind.Audio && track.Properties.GetValueOrDefault("codec_id") == "A_DTS"))
+        if (retainedTracks.Any(DtsDefaultDurationPolicy.IsDts))
         {
             // Keep Matroska packets instead of invoking the DTS packetizer's continuous sample-clock reconstruction.
             arguments.AddRange(["--engage", "force_passthrough_packetizer"]);
@@ -74,6 +76,35 @@ internal static class MkvArguments
 
         arguments.Add(request.InputProjection?.CreatedFile.FullPath ?? request.Plan.Inspection.Source.FullPath);
         return arguments;
+    }
+
+    /// <summary>Uses the explicit output order, never the source index or user-provided track labels.</summary>
+    internal static IReadOnlyList<string> OpusDelayEdits(RemuxRequest request)
+    {
+        var edits = new List<string>();
+        var ordinal = 0;
+
+        foreach (var track in request.Plan.RetainedTracks)
+        {
+            ordinal++;
+
+            if (track.Kind != TrackKind.Audio || track.Properties.GetValueOrDefault("codec_id") != "A_OPUS"
+                || !ulong.TryParse(track.Properties.GetValueOrDefault("codec_delay"), NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var delay) || delay == 0)
+            {
+                continue;
+            }
+
+            if (edits.Count == 0)
+            {
+                edits.AddRange(["--output-charset", "UTF-8", request.CandidatePath]);
+            }
+
+            edits.AddRange(["--edit", "track:" + ordinal.ToString(CultureInfo.InvariantCulture),
+                "--set", "codec-delay=" + delay.ToString(CultureInfo.InvariantCulture)]);
+        }
+
+        return edits;
     }
 
     /// <summary>Adds explicit keep IDs or the documented remove-all option for an empty selection.</summary>

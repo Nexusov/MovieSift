@@ -17,6 +17,75 @@ namespace MovieSift.Infrastructure.Tests;
 /// <summary>Exercises real MKVToolNix identification, remux, verification, and retained encoded payloads.</summary>
 public sealed class MkvBackendIntegrationTests
 {
+    /// <summary>Removing an earlier audio track changes the Opus ordinal while DTS requires passthrough.</summary>
+    [MediaFact]
+    public async Task DtsPassthroughRestoresOpusDelayOnlyOnTheNewTrackOrdinal()
+    {
+        using var workspace = new TestWorkspace();
+        var token = TestContext.Current.CancellationToken;
+        var source = Path.Combine(MediaTestEnvironment.FixtureDirectory, "dts-opus.mkv");
+        var before = await HashAsync(source);
+        var destination = Path.Combine(workspace.Path, "kept.mkv");
+        var backend = MediaTestEnvironment.CreateBackend(Path.Combine(workspace.Path, "scratch"));
+        var inspection = await backend.InspectAsync(new(source, token));
+        var opus = Assert.Single(inspection.Tracks, track => track.Properties["codec_id"] == "A_OPUS");
+        Assert.Equal("6500000", opus.Properties["codec_delay"]);
+        var retained = inspection.Tracks.Where(track => track.Kind == TrackKind.Video ||
+            DtsDefaultDurationPolicy.IsDts(track) || track == opus).Select(track => track.Id).ToArray();
+        var plan = Assert.IsType<RemuxPlan>(PlanBuilder.Build(new(inspection, retained, destination, false)).Plan);
+        var coordinator = new JobCoordinator(backend, new FileSourceAccess(), new OwnedOutputStore(Path.Combine(workspace.Path, "data")));
+        var result = await coordinator.RunAsync(new(plan, CancellationToken: token));
+        Assert.True(result.Phase == JobPhase.Completed, $"{result.Failure} {result.Verification}");
+        Assert.Empty(result.CleanupIssues);
+        var output = await backend.InspectAsync(new(destination, token));
+        var after = Assert.Single(output.Tracks, track => track.Properties["codec_id"] == "A_OPUS");
+        Assert.NotEqual(opus.Id, after.Id);
+        Assert.Equal(opus.Properties["codec_delay"], after.Properties["codec_delay"]);
+        Assert.Equal(before, await HashAsync(source));
+    }
+
+    /// <summary>Checks existing per-track statistics and intentional indentation across a track index change.</summary>
+    [MediaFact]
+    public async Task RemovingAudioPreservesStatisticsAndIndentedSubtitles()
+    {
+        using var workspace = new TestWorkspace();
+        var token = TestContext.Current.CancellationToken;
+        var source = Path.Combine(workspace.Path, "statistics.mkv");
+        var destination = Path.Combine(workspace.Path, "result.mkv");
+        var subtitles = Path.Combine(workspace.Path, "indented.srt");
+        const string FirstLine = "    Look here";
+        const string SecondLine = "      Second line";
+        await File.WriteAllTextAsync(subtitles, $"1\n00:00:00,100 --> 00:00:01,600\n{FirstLine}\n{SecondLine}\n\n", token);
+        var tools = MkvToolPaths.FromDirectory(MediaTestEnvironment.ToolDirectory);
+        var environment = tools.NativeLibraryDirectory is { } directory
+            ? new Dictionary<string, string> { ["LD_LIBRARY_PATH"] = directory } : null;
+        var generated = await new OwnedProcessRunner().RunAsync(new ProcessRequest(tools.MkvMerge,
+            ["--engage", "keep_whitespaces_in_text_subtitles", "-o", source, "--no-subtitles",
+                Path.Combine(MediaTestEnvironment.FixtureDirectory, "ordinary.mkv"), subtitles],
+            32768, TimeSpan.FromMinutes(2), null, token, environment));
+        Assert.Equal(0, generated.ExitCode);
+        var writer = await new OwnedProcessRunner().RunAsync(new ProcessRequest(tools.MkvPropEdit,
+            [source, "--edit", "info", "--set", "writing-application=Lavf61.5.0", "--set", "muxing-application=Lavf61.5.0"],
+            32768, TimeSpan.FromMinutes(2), null, token, environment));
+        Assert.Equal(0, writer.ExitCode);
+        var backend = MediaTestEnvironment.CreateBackend(Path.Combine(workspace.Path, "scratch"));
+        var inspection = await backend.InspectAsync(new(source, token));
+        var removed = inspection.Tracks.First(track => track.Kind == TrackKind.Audio);
+        var retained = inspection.Tracks.Where(track => track.Id != removed.Id).Select(track => track.Id).ToArray();
+        var plan = Assert.IsType<RemuxPlan>(PlanBuilder.Build(new(inspection, retained, destination, false)).Plan);
+        var coordinator = new JobCoordinator(backend, new FileSourceAccess(), new OwnedOutputStore(Path.Combine(workspace.Path, "data")));
+        var result = await coordinator.RunAsync(new(plan, CancellationToken: token));
+        Assert.True(result.Phase == JobPhase.Completed, $"{result.Failure} {result.Verification}");
+        Assert.Empty(result.CleanupIssues);
+        var output = await backend.InspectAsync(new(destination, token));
+        var text = Assert.Single(output.Tracks, track => track.Kind == TrackKind.Subtitles);
+        var extracted = Path.Combine(workspace.Path, "result.srt");
+        await ExtractAsync(new(destination, "tracks", text.Id, extracted));
+        var lines = await File.ReadAllLinesAsync(extracted, token);
+        Assert.Contains(FirstLine, lines);
+        Assert.Contains(SecondLine, lines);
+    }
+
     /// <summary>Exposes the structural scan separately and records bounded timings without adding packet extraction.</summary>
     [MediaFact]
     public async Task InspectionReportsItsRealBoundariesAndStageTimings()
@@ -54,7 +123,7 @@ public sealed class MkvBackendIntegrationTests
         var fixturePath = Path.Combine(MediaTestEnvironment.FixtureDirectory, "ordinary.mkv");
         var sourceDirectory = Path.Combine(workspace.Path, "source files");
         Directory.CreateDirectory(sourceDirectory);
-        var sourcePath = Path.Combine(sourceDirectory, "-исходник ; & replace.mkv");
+        var sourcePath = Path.Combine(sourceDirectory, "-РёСЃС…РѕРґРЅРёРє ; & replace.mkv");
         File.Copy(fixturePath, sourcePath);
         var originalHash = await HashAsync(sourcePath);
         Assert.Equal(originalHash, await HashAsync(fixturePath));
@@ -126,7 +195,7 @@ public sealed class MkvBackendIntegrationTests
     {
         using var workspace = new TestWorkspace();
         var fixturePath = Path.Combine(MediaTestEnvironment.FixtureDirectory, fixtureName);
-        var sourcePath = Path.Combine(workspace.Path, "-исходник ; & sample.mkv");
+        var sourcePath = Path.Combine(workspace.Path, "-РёСЃС…РѕРґРЅРёРє ; & sample.mkv");
         File.Copy(fixturePath, sourcePath);
         var originalHash = await HashAsync(sourcePath);
         var backend = MediaTestEnvironment.CreateBackend(Path.Combine(workspace.Path, "scratch"));
@@ -134,13 +203,13 @@ public sealed class MkvBackendIntegrationTests
         Assert.Equal(20, inspection.Backend.IdentificationFormatVersion);
         Assert.True(inspection.HasChapters);
         Assert.True(inspection.HasTags);
-        Assert.Equal("Original attachment description / Описание", Assert.Single(inspection.Attachments).Description);
+        Assert.Equal("Original attachment description / РћРїРёСЃР°РЅРёРµ", Assert.Single(inspection.Attachments).Description);
         var audioTracks = inspection.Tracks.Where(track => track.Kind == TrackKind.Audio).ToArray();
         Assert.Equal(audioTracks[0].Codec, audioTracks[1].Codec);
         Assert.Equal(audioTracks[0].Language, audioTracks[1].Language);
         Assert.Equal(audioTracks[0].Title, audioTracks[1].Title);
         var retained = inspection.Tracks.Where(track => track.Kind == TrackKind.Video || track.Id == audioTracks[1].Id).ToImmutableArray();
-        var candidatePath = Path.Combine(workspace.Path, "новый output.mkv");
+        var candidatePath = Path.Combine(workspace.Path, "РЅРѕРІС‹Р№ output.mkv");
         var plan = PlanBuilder.Build(new PlanRequest(inspection, retained.Select(track => track.Id).ToArray(), candidatePath, false)).Plan!;
         var progress = new List<double>();
         var toolResult = await backend.RemuxAsync(new RemuxRequest(plan, candidatePath, new SynchronousProgress(progress.Add)));

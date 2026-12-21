@@ -7,8 +7,8 @@ namespace MovieSift.Infrastructure.MediaTools;
 internal static class MkvTimestampComparison
 {
     private const string RequiredHeader = "# timestamp format v2";
-    private const double TimestampToleranceMilliseconds = 1;
-    private const double NanosecondsPerMillisecond = 1_000_000;
+    private const decimal TimestampToleranceMilliseconds = 1;
+    private const decimal NanosecondsPerMillisecond = 1_000_000;
 
     /// <summary>Retains frame-count and timestamp checks while recognizing only a proven unknown codec end boundary.</summary>
     internal static async Task<bool> EquivalentAsync(TrackTimestampComparison request)
@@ -25,12 +25,11 @@ internal static class MkvTimestampComparison
 
         var sourceLine = await sourceReader.ReadLineAsync(request.CancellationToken).ConfigureAwait(false);
         var candidateLine = await candidateReader.ReadLineAsync(request.CancellationToken).ConfigureAwait(false);
-        double? lastSourceFrame = null;
-        double? lastCandidateFrame = null;
+        decimal? lastSourceFrame = null;
+        decimal? lastCandidateFrame = null;
 
         while (true)
         {
-
             if (sourceLine is null || candidateLine is null)
             {
                 return sourceLine is null && candidateLine is null && lastSourceFrame is null;
@@ -73,7 +72,13 @@ internal static class MkvTimestampComparison
         }
     }
 
-    /// <summary>Recognizes the extractor's final unknown-duration sentinel only after independently proven AAC or DTS header addition.</summary>
+    internal static bool PermitsDurationAddition(TrackSemanticComparison comparison)
+    {
+        return AacDefaultDurationPolicy.PermitsAddition(comparison) || DtsDefaultDurationPolicy.PermitsAddition(comparison)
+            || Ac3DefaultDurationPolicy.PermitsAddition(comparison);
+    }
+
+    /// <summary>Recognizes the extractor's final unknown-duration sentinel only after independently proven audio header addition.</summary>
     private static bool IsUnknownCodecEnd(EndBoundary request)
     {
         // Pinned102 src/extract/tracks.cpp close_timestamp_files writes one end boundary after all frames.
@@ -81,7 +86,7 @@ internal static class MkvTimestampComparison
         var unknownSourceEnd = request.SourceEnd == request.LastSourceFrame;
 
         var comparison = new TrackSemanticComparison(request.Comparison.SourceTrack, request.Comparison.CandidateTrack);
-        var provenAddition = AacDefaultDurationPolicy.PermitsAddition(comparison) || DtsDefaultDurationPolicy.PermitsAddition(comparison);
+        var provenAddition = PermitsDurationAddition(comparison);
 
         if (!unknownSourceEnd || !provenAddition)
         {
@@ -94,10 +99,10 @@ internal static class MkvTimestampComparison
     }
 
     /// <summary>Parses a finite invariant timestamp emitted by the pinned extractor.</summary>
-    private static double? ParseTimestamp(string text)
+    private static decimal? ParseTimestamp(string text)
     {
-        var validTimestamp = double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
-            && double.IsFinite(value);
+        var validTimestamp = decimal.TryParse(text, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var value)
+            && value is >= long.MinValue and <= long.MaxValue;
         return validTimestamp ? value : null;
     }
 
@@ -107,9 +112,9 @@ internal static class MkvTimestampComparison
         return Math.Abs(request.Expected - request.Actual) <= TimestampToleranceMilliseconds;
     }
 
-    private sealed record TimestampValues(double Expected, double Actual);
-    private sealed record EndBoundary(TrackTimestampComparison Comparison, double SourceEnd, double CandidateEnd,
-        double LastSourceFrame, double LastCandidateFrame);
+    private readonly record struct TimestampValues(decimal Expected, decimal Actual);
+    private sealed record EndBoundary(TrackTimestampComparison Comparison, decimal SourceEnd, decimal CandidateEnd,
+        decimal LastSourceFrame, decimal LastCandidateFrame);
 }
 
 internal sealed record TrackTimestampComparison(string SourcePath, string CandidatePath,

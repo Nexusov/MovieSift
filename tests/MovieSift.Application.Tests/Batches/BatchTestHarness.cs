@@ -39,6 +39,7 @@ internal sealed class BatchTestHarness : IMediaBackend, ISourceAccess, IOutputSt
     public Func<VerifyRequest, Task>? OnVerify { get; set; }
     public Func<OutputRequest, Task>? OnCleanup { get; set; }
     public Action<OutputRequest>? OnPublish { get; set; }
+    public Action? OnReadRevision { get; set; }
     public BatchSession Session { get; }
     public BatchCoordinator Coordinator { get; }
 
@@ -170,6 +171,7 @@ internal sealed class BatchTestHarness : IMediaBackend, ISourceAccess, IOutputSt
     /// <summary>Returns current source or candidate identity without touching the filesystem.</summary>
     public Task<SourceRevision> ReadRevisionAsync(SourceRequest request)
     {
+        OnReadRevision?.Invoke();
         request.CancellationToken.ThrowIfCancellationRequested();
         return Task.FromResult(Revisions[request.Path]);
     }

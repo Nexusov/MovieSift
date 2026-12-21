@@ -432,7 +432,7 @@ public sealed partial class BatchCoordinator(
             return BatchPauseReason.Cancelled;
         }
 
-        if (result.Phase == JobPhase.Failed)
+        if (result.Phase == JobPhase.Failed || result.Failure is not null)
         {
             return BatchPauseReason.ItemFailed;
         }

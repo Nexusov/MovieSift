@@ -12,7 +12,6 @@ using MovieSift.Desktop.Appearance;
 using MovieSift.Desktop.Localization;
 using MovieSift.Desktop.ViewModels;
 using MovieSift.Desktop.Views;
-using Serilog;
 using Xunit;
 
 namespace MovieSift.Desktop.Tests;
@@ -443,11 +442,10 @@ public sealed class AppearanceTests
     [AvaloniaFact]
     public async Task UnchangedSettingsViewAndLanguageChangesDoNotSaveOrBecomeActiveWork()
     {
-        var fixture = new BatchViewModelFixture();
         var store = new AppearanceUiStore();
-        var editor = new AppearanceViewModel(new(store, fixture.Localization, new(Avalonia.Application.Current)));
-        using var logger = new LoggerConfiguration().CreateLogger();
-        var shell = new MainViewModel(new(fixture.Settings, fixture.Outputs, fixture.Localization, true, logger, fixture.Batch, editor));
+        var fixture = new BatchViewModelFixture(appearanceStore: store);
+        var editor = fixture.Appearance;
+        var shell = fixture.Main;
         var window = new MainWindow { DataContext = shell };
         window.Show();
 

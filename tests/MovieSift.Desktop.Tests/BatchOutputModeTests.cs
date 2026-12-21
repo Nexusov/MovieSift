@@ -62,6 +62,50 @@ public sealed class BatchOutputModeTests
         Assert.Empty(fixture.Backend.RemuxRequests);
     }
 
+    /// <summary>Unsupported rows have no derived copy destination and must not block included rows after exclusion.</summary>
+    [AvaloniaFact]
+    public async Task ExcludedUnsupportedRowDoesNotBlockReturningToCopies()
+    {
+        var fixture = new BatchViewModelFixture();
+        await fixture.QueueInitialization;
+        var path = Path.Combine(Path.GetTempPath(), "unsupported.mov");
+        var valid = fixture.Backend.Inspections.Values.First().Source;
+        fixture.Discovery.Result = new([valid], [new(path, new(ErrorCode.UnsupportedContainer))]);
+        var batch = fixture.Batch;
+        await batch.AddFilesCommand.ExecuteAsync(null);
+        batch.SelectedOutputModeIndex = (int)OutputMode.ReplaceSource;
+        var invalid = batch.Items.Single(item => item.SourcePath == path);
+        invalid.Included = false;
+        batch.SelectedOutputModeIndex = (int)OutputMode.Copy;
+        Assert.True(batch.IsCopyMode);
+        Assert.True(batch.ReviewCommand.CanExecute(null));
+        await batch.ReviewCommand.ExecuteAsync(null);
+        Assert.Equal(OutputMode.Copy, Assert.Single(batch.Snapshot.Review!.Items).Plan.OutputMode);
+        Assert.Equal(ErrorCode.UnsupportedContainer, invalid.Snapshot.Failure?.Code);
+        Assert.Empty(fixture.Backend.RemuxRequests);
+    }
+
+    /// <summary>A completed item must not hide a replacement warning for the remaining original.</summary>
+    [AvaloniaFact]
+    public async Task ContinuationStillNamesTheRemainingReplacement()
+    {
+        var fixture = new BatchViewModelFixture();
+        await fixture.PrepareAsync();
+        fixture.Backend.OnRemux = _ =>
+        {
+            fixture.Coordinator.Pause();
+            return Task.CompletedTask;
+        };
+        var batch = fixture.Batch;
+        await batch.RunCommand.ExecuteAsync(null);
+        Assert.NotEmpty(batch.Items[0].PublishedPath);
+        batch.SelectedOutputModeIndex = (int)OutputMode.ReplaceSource;
+        await batch.ReviewCommand.ExecuteAsync(null);
+        Assert.True(batch.CanRun);
+        Assert.Equal("Replace 1 original", batch.RunActionText);
+        Assert.Single(fixture.Backend.RemuxRequests);
+    }
+
     /// <summary>Files from each source directory get adjacent default copies with no additional folder-picker step.</summary>
     [AvaloniaFact]
     public async Task CopyIsTheDefaultAndNeedsNoOutputFolderPicker()

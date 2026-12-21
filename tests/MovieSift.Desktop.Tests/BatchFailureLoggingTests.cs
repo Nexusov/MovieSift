@@ -1,6 +1,11 @@
+using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
 using MovieSift.Application;
 using MovieSift.Core.Failures;
+using MovieSift.Desktop.Views;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
@@ -91,6 +96,54 @@ public sealed class BatchFailureLoggingTests
         Assert.Equal(result.Failure.Detail, Scalar(entry, "Detail"));
         Assert.Null(result.PublishedPath);
         Assert.Single(fixture.Backend.RemuxRequests);
+    }
+
+    /// <summary>The visible pause identifies the failed job even when another file owns the editor.</summary>
+    [AvaloniaFact]
+    public async Task PausedJobNamesItsSourceAndLocalizedCauseWithoutDumpingDiagnostics()
+    {
+        var fixture = new BatchViewModelFixture();
+        await fixture.PrepareAsync();
+        var batch = fixture.Batch;
+        var failed = batch.Items[0];
+        const string privateDetail = "technical detail withheld from the footer";
+        fixture.Backend.OnRemux = _ => throw new OperationFailureException(
+            new(ErrorCode.UnsupportedFeature, privateDetail, ErrorReason.DtsTiming));
+        var view = new BatchView { DataContext = batch };
+        var window = new Window { Content = view, Width = 640, Height = 480 };
+        window.Show();
+
+        try
+        {
+            await batch.RunCommand.ExecuteAsync(null);
+            Dispatcher.UIThread.RunJobs();
+            Assert.NotSame(failed, batch.SelectedItem);
+            Assert.Same(failed, batch.FailedJob);
+            Assert.Equal(failed.FileName, view.FindControl<TextBlock>("FailedFileName")!.Text);
+            var cause = view.FindControl<TextBlock>("FailedFileReason")!;
+            Assert.True(cause.IsEffectivelyVisible);
+            Assert.Equal(fixture.Localization["ErrorReasonDtsTiming"], cause.Text);
+            Assert.Contains(privateDetail, failed.Diagnostics);
+            fixture.Localization.SetLanguage("ru");
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(fixture.Localization["ErrorReasonDtsTiming"], cause.Text);
+            var details = view.FindControl<Button>("FailedFileDetails")!;
+            window.UpdateLayout();
+            var bounds = new Rect(details.TranslatePoint(default, window)!.Value, details.Bounds.Size);
+            Assert.True(bounds.Width > 0 && bounds.Height > 0);
+            Assert.True(new Rect(window.ClientSize).Contains(bounds));
+            Assert.True(details.Focus());
+            details.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Same(failed, batch.SelectedItem);
+            Assert.True(batch.IsDetailsOpen);
+            failed.Included = false;
+            Assert.False(batch.HasFailedJob);
+            Assert.Single(fixture.Backend.RemuxRequests);
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     /// <summary>Returned failures reach an actual portable-style log file after its buffered sink is flushed.</summary>
